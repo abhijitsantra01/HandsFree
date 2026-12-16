@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SkyDiveLite</title>
+  <style>
+    body {
+      margin: 0;
+      padding: 14px 16px;
+      min-width: 280px;
+      max-width: 340px;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #0f172a;
+      color: #f8fafc;
+    }
+
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 10px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+    }
+
+    .popup-orb {
+      width: 26px;
+      height: 26px;
+      perspective: 120px;
+      border-radius: 50%;
+      background: radial-gradient(circle at 35% 35%, rgba(255, 84, 56, 0.35), rgba(66, 73, 229, 0.25));
+      flex-shrink: 0;
+    }
+
+    .ai-status-line {
+      font-size: 11px;
+      color: #94a3b8;
+    }
+
+    .ai-status-line.active {
+      color: #38bdf8;
+    }
+
+    .title {
+      font-size: 14px;
+      font-weight: 600;
+      letter-spacing: 0.2px;
+    }
+
+    .badge {
+      font-size: 11px;
+      padding: 2px 6px;
+      border-radius: 999px;
+      background: #1e293b;
+      color: #38bdf8;
+      border: 1px solid #334155;
+    }
+
+    .ws-status {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: #1e293b;
+      border: 1px solid #334155;
+      margin-bottom: 10px;
+    }
+
+    .ws-dot {
+      display: inline-block;
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      margin-right: 6px;
+      background: #ef4444;
+    }
+
+    .ws-dot.connected {
+      background: #22c55e;
+    }
+
+    .metrics {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+
+    .card {
+      background: #1e293b;
+      border: 1px solid #334155;
+      border-radius: 8px;
+      padding: 10px 12px;
+      margin-bottom: 10px;
+    }
+
+    .metric-card {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      margin-bottom: 0;
+    }
+
+    .label {
+      font-size: 11px;
+      color: #94a3b8;
+      text-transform: uppercase;
+      letter-spacing: 0.4px;
+    }
+
+    .value {
+      font-size: 20px;
+      font-weight: 700;
+      color: #38bdf8;
+    }
+
+    .active-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 6px;
+    }
+
+    .status-pill {
+      font-size: 10px;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: #0f172a;
+      color: #cbd5e1;
+      border: 1px solid #334155;
+    }
+
+    .active-title {
+      font-size: 13px;
+      font-weight: 500;
+      color: #e2e8f0;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .dom-stats {
+      display: flex;
+      justify-content: space-between;
+      font-size: 12px;
+      color: #cbd5e1;
+      margin-top: 6px;
+    }
+
+    details {
+      background: #1e293b;
+      border: 1px solid #334155;
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 12px;
+    }
+
+    summary {
+      cursor: pointer;
+      color: #cbd5e1;
+      font-weight: 500;
+    }
+
+    .config-body {
+      margin-top: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    input {
+      width: 100%;
+      box-sizing: border-box;
+      padding: 6px 8px;
+      border-radius: 6px;
+      border: 1px solid #334155;
+      background: #0f172a;
+      color: #f8fafc;
+      font-size: 12px;
+    }
+
+    .btn-row {
+      display: flex;
+      gap: 6px;
+      margin-top: 4px;
+    }
+
+    button {
+      flex: 1;
+      padding: 6px 8px;
+      border-radius: 6px;
+      border: 1px solid #334155;
+      background: #0284c7;
+      color: #ffffff;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+
+    button.secondary {
+      background: #334155;
+    }
+
+    .error-note {
+      font-size: 11px;
+      color: #f87171;
+      margin-top: 4px;
+    }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <div class="brand">
+      <div id="popup-orb" class="popup-orb"></div>
+      <div>
+        <div class="title">SkyDiveLite</div>
+        <div id="ai-status-text" class="ai-status-line">Idle</div>
+      </div>
+    </div>
+    <span class="badge">v2</span>
+  </div>
+
+  <div class="ws-status">
+    <span>
+      <span id="ws-dot" class="ws-dot"></span>
+      Backend: <strong id="ws-status-text">Disconnected</strong>
+    </span>
+    <button id="reconnect-btn" class="secondary" style="flex: 0; padding: 3px 8px;">Reconnect</button>
+  </div>
+  <div id="ws-error-note" class="error-note" hidden></div>
+
+  <div class="metrics">
+    <div class="card metric-card">
+      <span class="label">Windows</span>
+      <span id="window-count" class="value">--</span>
+    </div>
+    <div class="card metric-card">
+      <span class="label">Open Tabs</span>
+      <span id="tab-count" class="value">--</span>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="active-header">
+      <span class="label">Active Tab</span>
+      <span id="active-tab-status" class="status-pill">--</span>
+    </div>
+    <div id="active-tab-title" class="active-title">--</div>
+  </div>
+
+  <div class="card">
+    <div class="active-header">
+      <span class="label">Active Page DOM</span>
+      <span id="page-nav-gen" class="status-pill">gen --</span>
+    </div>
+    <div class="dom-stats">
+      <span>Elements: <strong id="page-element-count">--</strong></span>
+      <span>Headings: <strong id="page-heading-count">--</strong></span>
+    </div>
+  </div>
+
+  <details>
+    <summary>Backend Config</summary>
+    <div class="config-body">
+      <label class="label" for="token-input">Local Token</label>
+      <input id="token-input" type="password" placeholder="Paste SKYDIVE_LOCAL_TOKEN" />
+      <label class="label" for="profile-input">Profile ID</label>
+      <input id="profile-input" type="text" value="AgentDev" placeholder="AgentDev" />
+      <div class="btn-row">
+        <button id="save-config-btn" type="button">Save & Connect</button>
+      </div>
+    </div>
+  </details>
+
+  <script src="task_overlay.js"></script>
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

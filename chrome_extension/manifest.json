@@ -1,0 +1,54 @@
+{
+  "manifest_version": 3,
+  "name": "SkyDiveLite",
+  "version": "0.1.0",
+  "description": "Local-first Environment Intelligence & Voice-Controlled Chrome Agent (Phase 5)",
+  "minimum_chrome_version": "116",
+  "permissions": [
+    "tabs",
+    "storage",
+    "debugger",
+    "scripting"
+  ],
+  "host_permissions": [
+    "http://localhost/*",
+    "http://127.0.0.1/*",
+    "https://*/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "http://localhost/*",
+        "http://127.0.0.1/*",
+        "https://*/*"
+      ],
+      "js": [
+        "dom_walker.js",
+        "action_executor.js",
+        "task_overlay.js",
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "SkyDiveLite"
+  },
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "assets/thinking_orb.json"
+      ],
+      "matches": [
+        "http://localhost/*",
+        "http://127.0.0.1/*",
+        "https://*/*"
+      ]
+    }
+  ]
+}

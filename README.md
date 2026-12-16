@@ -27,6 +27,18 @@ Once you have SkyDiveLite running in Chrome, open a few tabs and test how it han
 
 ---
 
+## Setup & Launch
+
+To run Chrome without the `"started debugging this browser"` infobar during CDP-assisted actions (such as screenshots or accessibility tree inspection), launch your `AgentDev` profile using `--silent-debugger-extension-api`:
+
+```powershell
+.\scripts\launch_agent_chrome.ps1
+```
+
+Or double-click / run `scripts\launch_agent_chrome.bat`.
+
+---
+
 ## Built for Experimentation
 
 SkyDiveLite is an experimental project designed to explore natural, voice-first browsing. Try it on your favorite websites, push it with multi-step requests, and see how far you can take hands-free web control.
