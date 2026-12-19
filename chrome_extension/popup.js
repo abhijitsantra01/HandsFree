@@ -18,7 +18,6 @@ const portInputEl = document.getElementById("port-input");
 const profileInputEl = document.getElementById("profile-input");
 const saveConfigBtn = document.getElementById("save-config-btn");
 const cdpStatusPillEl = document.getElementById("cdp-status-pill");
-const enableCdpBtn = document.getElementById("enable-cdp-btn");
 
 const windowCountEl = document.getElementById("window-count");
 const tabCountEl = document.getElementById("tab-count");
@@ -112,14 +111,12 @@ function renderState(state) {
 }
 
 async function refreshCdpPermissionStatus() {
-  if (!cdpStatusPillEl || !enableCdpBtn || !chrome.permissions?.contains) {
+  if (!cdpStatusPillEl) {
     return;
   }
-  const granted = await chrome.permissions.contains({ permissions: ["debugger"] });
-  cdpStatusPillEl.textContent = granted ? "Enabled" : "Not Enabled";
-  cdpStatusPillEl.style.color = granted ? "#22c55e" : "#cbd5e1";
-  enableCdpBtn.textContent = granted ? "CDP Permission Enabled" : "Enable CDP (Debugger)";
-  enableCdpBtn.disabled = granted;
+  const available = Boolean(chrome.debugger);
+  cdpStatusPillEl.textContent = available ? "Enabled" : "Unavailable";
+  cdpStatusPillEl.style.color = available ? "#22c55e" : "#cbd5e1";
 }
 
 async function initPopup() {
@@ -172,20 +169,6 @@ saveConfigBtn.addEventListener("click", async () => {
   await chrome.storage.local.set({ wsToken, profileId, wsPort });
   await chrome.runtime.sendMessage({ type: "ws_config_updated" });
 });
-
-if (enableCdpBtn) {
-  enableCdpBtn.addEventListener("click", async () => {
-    try {
-      const granted = await chrome.permissions.request({ permissions: ["debugger"] });
-      await refreshCdpPermissionStatus();
-      if (!granted) {
-        console.info("[SkyDiveLite] Optional debugger permission declined.");
-      }
-    } catch (error) {
-      console.error("[SkyDiveLite] Failed to request debugger permission:", error);
-    }
-  });
-}
 
 reconnectBtn.addEventListener("click", async () => {
   await chrome.runtime.sendMessage({ type: "ws_reconnect" });

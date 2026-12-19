@@ -4,7 +4,16 @@
 
 ---
 
-## Supported Platforms
+## Choose Your Edition
+
+| Edition | Folder | Setup | Best For |
+| :--- | :--- | :--- | :--- |
+| **Zero-Python Extension** | [`extension_lite/`](extension_lite/README.md) | Load unpacked + paste API key (0 installs) | Instant use on **Windows, macOS, Linux, and ChromeOS** |
+| **Full Local Python Edition** | `chrome_extension/` + `backend/` | `setup.py` + `start.py` (local FastAPI + Silero VAD + CDP) | Power users wanting local VAD, CLI tools, and optional CDP automation |
+
+---
+
+## Supported Platforms (Full Local Python Edition)
 
 | Platform | Browsers | Status |
 | :--- | :--- | :--- |

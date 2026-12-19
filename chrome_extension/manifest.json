@@ -12,9 +12,7 @@
   "permissions": [
     "tabs",
     "storage",
-    "scripting"
-  ],
-  "optional_permissions": [
+    "scripting",
     "debugger"
   ],
   "host_permissions": [
