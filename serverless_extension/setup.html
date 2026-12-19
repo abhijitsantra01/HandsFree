@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>SkyDiveLite Serverless — Setup</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #0c0f15;
+        --card: #151a24;
+        --border: #273043;
+        --text: #e9eef7;
+        --muted: #93a1b9;
+        --accent: #7c5cff;
+        --accent-hover: #8f72ff;
+        --ok: #2ecc71;
+        --warn: #f1c40f;
+        --err: #ff6b6b;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        padding: 32px 16px;
+        background: var(--bg);
+        color: var(--text);
+        font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      }
+      main {
+        max-width: 620px;
+        margin: 0 auto;
+      }
+      header {
+        margin-bottom: 24px;
+      }
+      h1 {
+        margin: 0 0 6px;
+        font-size: 22px;
+      }
+      .subtitle {
+        color: var(--muted);
+        margin: 0;
+      }
+      .card {
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        padding: 18px 20px;
+        margin-bottom: 16px;
+      }
+      .card-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin-bottom: 12px;
+      }
+      h2 {
+        margin: 0;
+        font-size: 16px;
+      }
+      .pill {
+        font-size: 12px;
+        padding: 3px 10px;
+        border-radius: 999px;
+        border: 1px solid var(--border);
+        color: var(--muted);
+      }
+      .pill.ok { color: var(--ok); border-color: rgba(46, 204, 113, 0.45); background: rgba(46, 204, 113, 0.12); }
+      .pill.warn { color: var(--warn); border-color: rgba(241, 196, 15, 0.45); background: rgba(241, 196, 15, 0.12); }
+      .pill.err { color: var(--err); border-color: rgba(255, 107, 107, 0.45); background: rgba(255, 107, 107, 0.12); }
+      label {
+        display: block;
+        margin: 10px 0 4px;
+        font-size: 13px;
+        color: var(--muted);
+      }
+      input, select {
+        width: 100%;
+        padding: 9px 11px;
+        border-radius: 8px;
+        border: 1px solid var(--border);
+        background: #0e121a;
+        color: var(--text);
+        font-size: 14px;
+      }
+      .row {
+        display: flex;
+        gap: 8px;
+        align-items: center;
+      }
+      .row > input { flex: 1; }
+      .grid2 {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 10px;
+      }
+      button {
+        padding: 9px 14px;
+        border-radius: 8px;
+        border: 1px solid var(--border);
+        background: #1f2635;
+        color: var(--text);
+        font-weight: 600;
+        cursor: pointer;
+      }
+      button.primary {
+        background: var(--accent);
+        border-color: var(--accent);
+        color: #fff;
+      }
+      button.primary:hover { background: var(--accent-hover); }
+      button:disabled { opacity: 0.6; cursor: default; }
+      .actions {
+        margin-top: 14px;
+        display: flex;
+        gap: 10px;
+        align-items: center;
+      }
+      .status-msg {
+        font-size: 13px;
+        color: var(--ok);
+      }
+      a { color: #a792ff; text-decoration: none; }
+      a:hover { text-decoration: underline; }
+      .hint { font-size: 12px; color: var(--muted); margin-top: 8px; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <header>
+        <h1>SkyDiveLite Serverless Setup</h1>
+        <p class="subtitle">100% in-browser voice agent. Your API key stays strictly inside <code>chrome.storage.local</code>.</p>
+      </header>
+
+      <section class="card">
+        <div class="card-header">
+          <h2>1. Gemini API Key (BYOK) &amp; Models</h2>
+          <span class="pill" id="key-pill">Checking...</span>
+        </div>
+
+        <label for="api-key">GEMINI_API_KEY</label>
+        <div class="row">
+          <input id="api-key" type="password" placeholder="AIza..." autocomplete="off" />
+          <button id="toggle-key-btn" type="button">Show</button>
+        </div>
+
+        <div class="grid2">
+          <div>
+            <label for="primary-model">Primary Model</label>
+            <input id="primary-model" type="text" value="models/gemini-4-live" />
+          </div>
+          <div>
+            <label for="fallback-model">Fallback Model</label>
+            <input id="fallback-model" type="text" value="models/gemini-3.8-live" />
+          </div>
+        </div>
+
+        <div class="grid2">
+          <div>
+            <label for="thinking-level">Thinking Level</label>
+            <select id="thinking-level">
+              <option value="minimal">minimal (fast, BLOCKING tools — recommended)</option>
+              <option value="low">low (NON_BLOCKING tools)</option>
+              <option value="medium">medium (NON_BLOCKING tools)</option>
+              <option value="high">high (NON_BLOCKING tools)</option>
+            </select>
+          </div>
+          <div>
+            <label for="sleep-timeout">Auto-Sleep (seconds, 5–300)</label>
+            <input id="sleep-timeout" type="number" min="5" max="300" value="15" />
+          </div>
+        </div>
+
+        <div class="actions">
+          <button id="save-btn" class="primary" type="button">Save Settings</button>
+          <button id="reset-btn" type="button">Reset Defaults</button>
+          <span id="save-msg" class="status-msg"></span>
+        </div>
+        <div class="hint">
+          Need a key? Create one at
+          <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">Google AI Studio</a>.
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-header">
+          <h2>2. Microphone Permission</h2>
+          <span class="pill warn" id="mic-pill">Checking...</span>
+        </div>
+        <p class="hint" style="margin-top: 0;">
+          Chrome requires granting microphone access on a visible extension page before the hidden offscreen voice engine can capture audio.
+        </p>
+        <button id="mic-btn" class="primary" type="button">Grant Microphone Access</button>
+      </section>
+
+      <section class="card">
+        <div class="card-header">
+          <h2>3. CDP (Debugger) Assist</h2>
+          <span class="pill ok" id="cdp-pill">Enabled</span>
+        </div>
+        <p class="hint" style="margin-top: 0;">
+          Enables trusted CDP keypresses (<code>f</code>, <code>m</code>, <code>i</code>), AXTree inspection, canvas clicking, and viewport capture.
+        </p>
+        <button id="cdp-btn" type="button">Enable CDP Assist</button>
+      </section>
+    </main>
+
+    <script type="module" src="setup.js"></script>
+  </body>
+</html>

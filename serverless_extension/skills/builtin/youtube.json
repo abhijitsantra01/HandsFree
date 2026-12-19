@@ -1,0 +1,87 @@
+[
+  {
+    "id": "yt_minimize",
+    "domain": "youtube.com",
+    "match_patterns": ["youtube.com", "youtu.be"],
+    "trigger": "miniplayer",
+    "hint": "control_media('minimize')",
+    "steps": [
+      {
+        "tool": "control_media",
+        "args": {"action": "minimize"}
+      }
+    ],
+    "source": "builtin",
+    "verified_count": 1
+  },
+  {
+    "id": "yt_fullscreen",
+    "domain": "youtube.com",
+    "match_patterns": ["youtube.com", "youtu.be"],
+    "trigger": "fullscreen",
+    "hint": "control_media('fullscreen')",
+    "steps": [
+      {
+        "tool": "control_media",
+        "args": {"action": "fullscreen"}
+      }
+    ],
+    "source": "builtin",
+    "verified_count": 1
+  },
+  {
+    "id": "yt_theater",
+    "domain": "youtube.com",
+    "match_patterns": ["youtube.com", "youtu.be"],
+    "trigger": "theater",
+    "hint": "control_media('theater')",
+    "steps": [
+      {
+        "tool": "control_media",
+        "args": {"action": "theater"}
+      }
+    ],
+    "source": "builtin",
+    "verified_count": 1
+  },
+  {
+    "id": "yt_next_video",
+    "domain": "youtube.com",
+    "match_patterns": ["youtube.com", "youtu.be"],
+    "trigger": "next video",
+    "hint": "press_key('Shift+n')",
+    "steps": [
+      {
+        "tool": "press_key",
+        "args": {"key": "Shift+n"}
+      }
+    ],
+    "source": "builtin",
+    "verified_count": 1
+  },
+  {
+    "id": "yt_prev_video",
+    "domain": "youtube.com",
+    "match_patterns": ["youtube.com", "youtu.be"],
+    "trigger": "prev video",
+    "hint": "press_key('Shift+p')",
+    "steps": [
+      {
+        "tool": "press_key",
+        "args": {"key": "Shift+p"}
+      }
+    ],
+    "source": "builtin",
+    "verified_count": 1
+  },
+  {
+    "id": "yt_media",
+    "domain": "youtube.com",
+    "match_patterns": ["youtube.com", "youtu.be"],
+    "trigger": "quality/speed/seek/cc",
+    "hint": "control_media(set_quality|set_speed|seek|captions)",
+    "steps": [],
+    "source": "builtin",
+    "verified_count": 1
+  }
+]

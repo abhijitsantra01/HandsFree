@@ -1,0 +1,57 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import test from "node:test";
+
+import { DEFAULT_CONFIG, clampSleepTimeoutSec } from "../core/config.js";
+import {
+  buildClientContentMessage,
+  formatContextUpdateText,
+} from "../voice/live_protocol.js";
+import { SessionState, classifyCloseEvent } from "../voice/session_manager.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const EXT_ROOT = path.resolve(__dirname, "..");
+
+test("manifest.json defines Phase 4 commands, keeps debugger in permissions, no optional_permissions", async () => {
+  const manifest = JSON.parse(await readFile(path.join(EXT_ROOT, "manifest.json"), "utf8"));
+  assert.ok(manifest.permissions.includes("debugger"));
+  assert.equal(manifest.optional_permissions, undefined);
+  assert.equal(manifest.commands["toggle-listening"].suggested_key.default, "Alt+Shift+S");
+  assert.equal(manifest.commands["toggle-mute"].suggested_key.default, "Alt+Shift+M");
+});
+
+test("DEFAULT_CONFIG includes showOverlay: true, enableCdp: true, sleepTimeoutSec: 15", () => {
+  assert.equal(DEFAULT_CONFIG.showOverlay, true);
+  assert.equal(DEFAULT_CONFIG.enableCdp, true);
+  assert.equal(DEFAULT_CONFIG.sleepTimeoutSec, 15);
+  assert.equal(clampSleepTimeoutSec(1), 5);
+  assert.equal(clampSleepTimeoutSec(999), 300);
+  assert.equal(clampSleepTimeoutSec("20"), 20);
+});
+
+test("context update formatting and clientContent message builder work cleanly", () => {
+  const text = formatContextUpdateText({
+    activeTab: { title: "YouTube Video", domain: "youtube.com" },
+    tabCount: 3,
+    windowCount: 1,
+    siteSkills: ["[yt_minimize] miniplayer -> control_media('minimize')"],
+  });
+  assert.ok(text.includes("YouTube Video"));
+  assert.ok(text.includes("youtube.com"));
+  assert.ok(text.includes("3 tab(s)"));
+  assert.ok(text.includes("[yt_minimize]"));
+
+  const msg = buildClientContentMessage(text, false);
+  assert.deepEqual(msg.clientContent.turnComplete, false);
+  assert.equal(msg.clientContent.turns[0].role, "user");
+  assert.equal(msg.clientContent.turns[0].parts[0].text, text);
+});
+
+test("standby close event produces non-error standby state", () => {
+  const info = classifyCloseEvent(1008, "Session idle timeout");
+  assert.equal(info.kind, "inactivity_timeout");
+  assert.equal(info.nextState, SessionState.STANDBY);
+  assert.equal(info.shouldReconnect, false);
+});
