@@ -10,6 +10,7 @@ from typing import Any
 import httpx
 
 from backend.config import get_settings
+from backend.skills import get_skill_registry
 
 HELP_TEXT = """
 SkyDiveLite Text CLI Commands:
@@ -33,6 +34,8 @@ SkyDiveLite Text CLI Commands:
   ax [query]                 Inspect Chrome native Accessibility Tree
   axact <ref> <action> [text] Act on AXTree node (click|double_click|focus|hover|type)
   snap                       Capture active viewport screenshot metadata
+  skills [url]               Show matched skills for active tab or given URL
+  runskill <skill_id> [k=v]  Execute a runnable skill macro by ID
   clickxy <x> <y>            Click at viewport coordinates (x, y)
   hoverxy <x> <y>            Hover at viewport coordinates (x, y)
   typefocused <text> [--enter] Type directly into currently focused element/canvas
@@ -227,6 +230,53 @@ def handle_line(cli: CliClient, line: str) -> bool:
         if isinstance(res, dict) and isinstance(res.get("data"), dict) and "image_base64" in res["data"]:
             res["data"]["image_base64"] = f"<base64 {len(res['data']['image_base64'])} chars>"
         _print_json(res)
+        return True
+    if cmd == "skills":
+        url = args[0] if args else ""
+        if not url:
+            summary = cli.call_tool("get_page_summary")
+            if isinstance(summary, dict) and summary.get("url"):
+                url = str(summary["url"])
+            else:
+                active = cli.call_tool("get_active_tab")
+                if isinstance(active, dict) and active.get("domain"):
+                    url = f"https://{active['domain']}"
+        if not url:
+            print("No active tab available. Pass a URL: skills <url>")
+            return True
+        registry = get_skill_registry()
+        entries = registry.get_skills_for_url(url)
+        _print_json(
+            {
+                "url": url,
+                "site_skills": registry.format_compact_hints(url),
+                "skills": [
+                    {
+                        "id": s.id,
+                        "domain": s.domain,
+                        "trigger": s.trigger,
+                        "hint": s.hint,
+                        "source": s.source,
+                    }
+                    for s in entries
+                ],
+            }
+        )
+        return True
+    if cmd == "runskill":
+        if not args:
+            print("Usage: runskill <skill_id> [key=value ...]")
+            return True
+        skill_id = args[0]
+        params: dict[str, str] = {}
+        for token in args[1:]:
+            if "=" in token:
+                k, v = token.split("=", 1)
+                params[k] = v
+        tool_args: dict[str, Any] = {"skill_id": skill_id}
+        if params:
+            tool_args["params"] = params
+        _print_json(cli.call_tool("run_skill", tool_args))
         return True
     if cmd == "clickxy":
         if len(args) < 2:

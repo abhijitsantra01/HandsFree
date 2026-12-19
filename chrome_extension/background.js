@@ -689,19 +689,56 @@ async function executeMediaControlInMainWorld(mediaAction, rawValue) {
         await document.exitFullscreen();
       } catch {}
     }
+    const isYouTube =
+      /(^|\.)youtube\.com$/i.test(location.hostname) ||
+      Boolean(document.querySelector("#movie_player, .html5-video-player"));
+    if (document.querySelector(".ytp-miniplayer-active")) {
+      return { ok: true, method: "button", already_active: true };
+    }
     const ytMiniBtn = document.querySelector(".ytp-miniplayer-button");
     if (ytMiniBtn) {
-      ytMiniBtn.click();
-      return { ok: true, method: "yt_miniplayer_button" };
+      const rect = ytMiniBtn.getBoundingClientRect();
+      const style = getComputedStyle(ytMiniBtn);
+      if (rect.width > 0 && rect.height > 0 && style.display !== "none" && style.visibility !== "hidden") {
+        ytMiniBtn.click();
+        await new Promise((r) => setTimeout(r, 100));
+        if (document.querySelector(".ytp-miniplayer-active")) {
+          return { ok: true, method: "button" };
+        }
+      }
+    }
+    if (isYouTube) {
+      return {
+        ok: false,
+        needsFallback: true,
+        isYouTube: true,
+        error: "YouTube miniplayer button did not activate.",
+      };
+    }
+    if (document.pictureInPictureElement) {
+      return { ok: true, method: "pip", already_active: true };
     }
     const v = getPrimaryVideo();
-    if (v && v.requestPictureInPicture) {
+    if (v && typeof v.requestPictureInPicture === "function" && !v.disablePictureInPicture) {
       try {
         await v.requestPictureInPicture();
-        return { ok: Boolean(document.pictureInPictureElement), method: "picture_in_picture" };
+        if (document.pictureInPictureElement) {
+          return { ok: true, method: "pip" };
+        }
       } catch (e) {
-        return { ok: false, error: e?.message || String(e) };
+        return {
+          ok: false,
+          needsFallback: true,
+          isYouTube: false,
+          error: e?.message || String(e),
+        };
       }
+      return {
+        ok: false,
+        needsFallback: true,
+        isYouTube: false,
+        error: "Picture-in-Picture did not activate.",
+      };
     }
     return { ok: false, error: "Minimize / Picture-in-Picture unavailable on this page." };
   }
@@ -1048,6 +1085,68 @@ export async function executeBrowserAction(action, params = {}) {
           args: [mediaAction, params.value ?? ""],
         });
         const evalResult = execResults?.[0]?.result;
+        if (!evalResult?.ok && mediaAction === "minimize" && evalResult?.needsFallback) {
+          const minResult = await withDebugger(
+            tabId,
+            async (debuggee) => {
+              if (evalResult.isYouTube) {
+                await cdpEvaluate(
+                  debuggee,
+                  `(() => {
+                    const p = document.querySelector('#movie_player, video');
+                    if (p && p.focus) p.focus();
+                  })()`
+                );
+                await cdpDispatchKey(debuggee, "i");
+                await new Promise((r) => setTimeout(r, 120));
+                const ytActive = await cdpEvaluate(
+                  debuggee,
+                  `Boolean(document.querySelector(".ytp-miniplayer-active"))`
+                );
+                if (ytActive?.result?.value) {
+                  return { ok: true, method: "shortcut_i" };
+                }
+              }
+
+              const pipRes = await cdpEvaluate(
+                debuggee,
+                `(async () => {
+                  if (document.pictureInPictureElement) {
+                    return { ok: true, method: "pip", already_active: true };
+                  }
+                  const videos = Array.from(document.querySelectorAll("video")).filter((el) => {
+                    const r = el.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0;
+                  }).sort((a, b) => {
+                    const ra = a.getBoundingClientRect();
+                    const rb = b.getBoundingClientRect();
+                    return (rb.width * rb.height) - (ra.width * ra.height);
+                  });
+                  const v = videos[0] || document.querySelector("video");
+                  if (!v || typeof v.requestPictureInPicture !== "function" || v.disablePictureInPicture) {
+                    return { ok: false, error: "Picture-in-Picture unsupported on this page." };
+                  }
+                  try {
+                    await v.requestPictureInPicture();
+                    return { ok: Boolean(document.pictureInPictureElement), method: "pip" };
+                  } catch (e) {
+                    return { ok: false, error: e?.message || String(e) };
+                  }
+                })()`
+              );
+              return pipRes?.result?.value || { ok: false, error: "Minimize fallback failed." };
+            },
+            { bringToFront: true }
+          );
+          if (!minResult?.ok) {
+            return makeActionResult(
+              false,
+              "ERR_ELEMENT_NOT_INTERACTABLE",
+              minResult?.error || evalResult?.error || "Minimize failed."
+            );
+          }
+          return makeActionResult(true, null, null, { action: mediaAction, ...minResult });
+        }
         if (!evalResult?.ok) {
           return makeActionResult(
             false,

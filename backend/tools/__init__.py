@@ -8,6 +8,7 @@ from backend.tools.policy import (
     PermissionTier,
     PolicyDecision,
     PolicyEngine,
+    get_tool_tier,
     validate_navigation_url,
 )
 
@@ -21,5 +22,6 @@ __all__ = [
     "PermissionTier",
     "PolicyDecision",
     "PolicyEngine",
+    "get_tool_tier",
     "validate_navigation_url",
 ]

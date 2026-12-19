@@ -39,6 +39,7 @@ SUPPORTED_BACKEND_TOOLS = {
     "click_at",
     "hover_at",
     "type_focused",
+    "run_skill",
 }
 
 
@@ -160,7 +161,7 @@ def build_function_declarations(
         ),
         types.FunctionDeclaration(
             name="get_page_summary",
-            description="Get compact page summary: url, title, canvas_heavy, focused_element, headings, search_and_inputs, content_items, tables_count, and short text_excerpt.",
+            description="Get compact page summary: url, title, canvas_heavy, focused_element, headings, search_and_inputs, content_items, tables_count, site_skills, and short text_excerpt.",
             behavior=resolved_behavior,
             parameters=types.Schema(
                 type=types.Type.OBJECT,
@@ -493,6 +494,29 @@ def build_function_declarations(
                     "tab_id": types.Schema(type=types.Type.INTEGER, description="Optional tab_id; defaults to active tab."),
                 },
                 required=["text"],
+            ),
+        ),
+        types.FunctionDeclaration(
+            name="run_skill",
+            description="Execute a runnable skill macro from site_skills in one step by skill_id.",
+            behavior=resolved_behavior,
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "skill_id": types.Schema(
+                        type=types.Type.STRING,
+                        description="Exact skill_id from site_skills (e.g., 'yt_minimize', 'yt_next_video', 'sheets_jump_a1').",
+                    ),
+                    "params": types.Schema(
+                        type=types.Type.OBJECT,
+                        description="Optional key/value parameters to substitute into {placeholder} step args.",
+                    ),
+                    "tab_id": types.Schema(
+                        type=types.Type.INTEGER,
+                        description="Optional tab_id; defaults to active tab.",
+                    ),
+                },
+                required=["skill_id"],
             ),
         ),
         types.FunctionDeclaration(

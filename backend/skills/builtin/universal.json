@@ -1,0 +1,97 @@
+[
+  {
+    "id": "universal_back",
+    "domain": "universal",
+    "match_patterns": ["*"],
+    "trigger": "go back",
+    "hint": "navigate_history('back')",
+    "steps": [
+      {
+        "tool": "navigate_history",
+        "args": {"action": "back"}
+      }
+    ],
+    "source": "builtin",
+    "verified_count": 1
+  },
+  {
+    "id": "universal_forward",
+    "domain": "universal",
+    "match_patterns": ["*"],
+    "trigger": "go forward",
+    "hint": "navigate_history('forward')",
+    "steps": [
+      {
+        "tool": "navigate_history",
+        "args": {"action": "forward"}
+      }
+    ],
+    "source": "builtin",
+    "verified_count": 1
+  },
+  {
+    "id": "universal_reload",
+    "domain": "universal",
+    "match_patterns": ["*"],
+    "trigger": "reload page",
+    "hint": "navigate_history('reload')",
+    "steps": [
+      {
+        "tool": "navigate_history",
+        "args": {"action": "reload"}
+      }
+    ],
+    "source": "builtin",
+    "verified_count": 1
+  },
+  {
+    "id": "univ_tabs",
+    "domain": "universal",
+    "match_patterns": ["*"],
+    "trigger": "open/switch/close tab",
+    "hint": "create_new_tab / switch_tab / close_tab",
+    "steps": [],
+    "source": "builtin",
+    "verified_count": 1
+  },
+  {
+    "id": "univ_search",
+    "domain": "universal",
+    "match_patterns": ["*"],
+    "trigger": "find search bar",
+    "hint": "search_and_inputs -> list_page_items('inputs') -> press_key('/')",
+    "steps": [],
+    "source": "builtin",
+    "verified_count": 1
+  },
+  {
+    "id": "univ_undo",
+    "domain": "universal",
+    "match_patterns": ["*"],
+    "trigger": "undo",
+    "hint": "press_key('Control+z')",
+    "steps": [
+      {
+        "tool": "press_key",
+        "args": {"key": "Control+z"}
+      }
+    ],
+    "source": "builtin",
+    "verified_count": 1
+  },
+  {
+    "id": "univ_escape",
+    "domain": "universal",
+    "match_patterns": ["*"],
+    "trigger": "close popup",
+    "hint": "press_key('Escape')",
+    "steps": [
+      {
+        "tool": "press_key",
+        "args": {"key": "Escape"}
+      }
+    ],
+    "source": "builtin",
+    "verified_count": 1
+  }
+]

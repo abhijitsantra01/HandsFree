@@ -1,0 +1,62 @@
+[
+  {
+    "id": "sheets_inspect",
+    "domain": "docs.google.com/spreadsheets",
+    "match_patterns": ["docs.google.com/spreadsheets"],
+    "trigger": "inspect first",
+    "hint": "capture_viewport() before editing",
+    "steps": [
+      {
+        "tool": "capture_viewport",
+        "args": {}
+      }
+    ],
+    "source": "builtin",
+    "verified_count": 1
+  },
+  {
+    "id": "sheets_cell",
+    "domain": "docs.google.com/spreadsheets",
+    "match_patterns": ["docs.google.com/spreadsheets"],
+    "trigger": "jump cell",
+    "hint": "Name Box combobox via act_on_ax_node(type, press_enter=True)",
+    "steps": [],
+    "source": "builtin",
+    "verified_count": 1
+  },
+  {
+    "id": "sheets_move",
+    "domain": "docs.google.com/spreadsheets",
+    "match_patterns": ["docs.google.com/spreadsheets"],
+    "trigger": "move across row",
+    "hint": "press_key('Tab') or press_key('ArrowRight')",
+    "steps": [],
+    "source": "builtin",
+    "verified_count": 1
+  },
+  {
+    "id": "sheets_jump_a1",
+    "domain": "docs.google.com/spreadsheets",
+    "match_patterns": ["docs.google.com/spreadsheets"],
+    "trigger": "jump to A1",
+    "hint": "press_key('Control+Home')",
+    "steps": [
+      {
+        "tool": "press_key",
+        "args": {"key": "Control+Home"}
+      }
+    ],
+    "source": "builtin",
+    "verified_count": 1
+  },
+  {
+    "id": "sheets_safe",
+    "domain": "docs.google.com/spreadsheets",
+    "match_patterns": ["docs.google.com/spreadsheets"],
+    "trigger": "empty check",
+    "hint": "never overwrite occupied columns; check active_cell",
+    "steps": [],
+    "source": "builtin",
+    "verified_count": 1
+  }
+]

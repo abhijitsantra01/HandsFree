@@ -17,6 +17,7 @@ from backend.environment.models import (
     TabNode,
     WindowNode,
 )
+from backend.skills.registry import SkillRegistry, get_skill_registry
 
 logger = logging.getLogger(__name__)
 
@@ -43,8 +44,13 @@ def _extract_domain(url: str) -> str:
 class GraphManager:
     """Maintains the live EnvironmentGraph and serves token-compressed reads."""
 
-    def __init__(self, profile_id: str = "unknown") -> None:
+    def __init__(
+        self,
+        profile_id: str = "unknown",
+        skill_registry: SkillRegistry | None = None,
+    ) -> None:
         self.graph = EnvironmentGraph(profile_id=profile_id)
+        self.skill_registry = skill_registry or get_skill_registry()
 
     def apply_browser_snapshot(self, snapshot: BrowserSnapshotPayload) -> None:
         """Replace window/tab state from a full Chrome snapshot and prune stale pages."""
@@ -344,6 +350,13 @@ class GraphManager:
             )
         ][:8]
 
+        tab_url = page.url
+        if not tab_url:
+            for win in self.graph.windows.values():
+                if target_tab_id in win.tabs:
+                    tab_url = win.tabs[target_tab_id].url
+                    break
+
         return {
             "tab_id": page.tab_id,
             "url": page.url,
@@ -358,6 +371,7 @@ class GraphManager:
             "content_items": content_items,
             "tables_count": len(page.tables),
             "text_excerpt": page.text_excerpt[:400],
+            "site_skills": self.skill_registry.format_compact_hints(tab_url),
         }
 
     def read_page_content(

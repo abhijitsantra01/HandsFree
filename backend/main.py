@@ -76,7 +76,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         "click_at": page_tools.click_at,
         "hover_at": page_tools.hover_at,
         "type_focused": page_tools.type_focused,
+        "run_skill": page_tools.run_skill,
     }
+    page_tools.skill_dispatcher = tool_registry
 
     app = FastAPI(title="SkyDiveLite Local Backend", version="0.2.0")
     app.state.settings = cfg

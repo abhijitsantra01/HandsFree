@@ -114,10 +114,12 @@ class PageTools:
         graph_manager: GraphManager,
         bridge: CommandBridge,
         policy: PolicyEngine,
+        skill_dispatcher: Any = None,
     ) -> None:
         self.graph_manager = graph_manager
         self.bridge = bridge
         self.policy = policy
+        self.skill_dispatcher = skill_dispatcher
 
     def _find_tab(self, tab_id: int) -> TabNode | None:
         for win in self.graph_manager.graph.windows.values():
@@ -347,6 +349,8 @@ class PageTools:
             "f",
             "i",
             "m",
+            "n",
+            "p",
             "t",
             "a",
             "c",
@@ -621,3 +625,44 @@ class PageTools:
             },
         )
         return resp.model_dump()
+
+    async def run_skill(
+        self,
+        skill_id: str,
+        params: dict[str, Any] | None = None,
+        tab_id: int | None = None,
+        confirmation_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Execute a runnable SkillEntry macro sequentially via the tool dispatcher."""
+        from backend.skills.runner import execute_skill
+
+        dispatcher = self.skill_dispatcher
+        if dispatcher is None:
+            dispatcher = {
+                "get_page_summary": self.get_page_summary,
+                "read_page_content": self.read_page_content,
+                "find_elements": self.find_elements,
+                "list_page_items": self.list_page_items,
+                "refresh_page_state": self.refresh_page_state,
+                "click_element": self.click_element,
+                "type_text": self.type_text,
+                "press_key": self.press_key,
+                "control_media": self.control_media,
+                "inspect_ax_tree": self.inspect_ax_tree,
+                "act_on_ax_node": self.act_on_ax_node,
+                "capture_viewport": self.capture_viewport,
+                "click_at": self.click_at,
+                "hover_at": self.hover_at,
+                "type_focused": self.type_focused,
+                "scroll_page": self.scroll_page,
+            }
+
+        return await execute_skill(
+            skill_id=skill_id,
+            params=params,
+            tab_id=tab_id,
+            dispatcher=dispatcher,
+            registry=self.graph_manager.skill_registry,
+            policy=self.policy,
+            confirmation_id=confirmation_id,
+        )

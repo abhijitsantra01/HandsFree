@@ -144,6 +144,13 @@ class PolicyEngine:
                 return PermissionTier.TIER_3_HIGH_RISK
             return PermissionTier.TIER_2_DOM_MUTATE
 
+        if action == "run_skill":
+            return (
+                PermissionTier.TIER_3_HIGH_RISK
+                if sensitive
+                else PermissionTier.TIER_2_DOM_MUTATE
+            )
+
         return PermissionTier.TIER_3_HIGH_RISK
 
     def authorize(
@@ -261,3 +268,28 @@ class PolicyEngine:
             "error_code": decision.error_code or "ERR_PERMISSION_DENIED",
             "error_message": decision.error_message or "Permission denied.",
         }
+
+
+_DEFAULT_POLICY = PolicyEngine()
+
+
+def get_tool_tier(
+    tool: str,
+    args: dict[str, Any] | None = None,
+    policy: PolicyEngine | None = None,
+) -> PermissionTier:
+    """Return the effective PermissionTier for a backend tool call and its args."""
+    engine = policy or _DEFAULT_POLICY
+    step_args = args or {}
+    element_name = str(
+        step_args.get("expected_name") or step_args.get("element_name") or ""
+    )
+    sensitive = bool(step_args.get("sensitive", False))
+    raw_tab_count = step_args.get("tab_count", 1)
+    tab_count = raw_tab_count if isinstance(raw_tab_count, int) else 1
+    return engine.classify_action(
+        tool,
+        element_name=element_name,
+        sensitive=sensitive,
+        tab_count=tab_count,
+    )
