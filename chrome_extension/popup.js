@@ -14,8 +14,11 @@ const popupOrbEl = document.getElementById("popup-orb");
 const aiStatusTextEl = document.getElementById("ai-status-text");
 const reconnectBtn = document.getElementById("reconnect-btn");
 const tokenInputEl = document.getElementById("token-input");
+const portInputEl = document.getElementById("port-input");
 const profileInputEl = document.getElementById("profile-input");
 const saveConfigBtn = document.getElementById("save-config-btn");
+const cdpStatusPillEl = document.getElementById("cdp-status-pill");
+const enableCdpBtn = document.getElementById("enable-cdp-btn");
 
 const windowCountEl = document.getElementById("window-count");
 const tabCountEl = document.getElementById("tab-count");
@@ -108,10 +111,21 @@ function renderState(state) {
   renderPageSummary();
 }
 
+async function refreshCdpPermissionStatus() {
+  if (!cdpStatusPillEl || !enableCdpBtn || !chrome.permissions?.contains) {
+    return;
+  }
+  const granted = await chrome.permissions.contains({ permissions: ["debugger"] });
+  cdpStatusPillEl.textContent = granted ? "Enabled" : "Not Enabled";
+  cdpStatusPillEl.style.color = granted ? "#22c55e" : "#cbd5e1";
+  enableCdpBtn.textContent = granted ? "CDP Permission Enabled" : "Enable CDP (Debugger)";
+  enableCdpBtn.disabled = granted;
+}
+
 async function initPopup() {
   try {
-    const [{ wsToken, profileId }, sessionData] = await Promise.all([
-      chrome.storage.local.get(["wsToken", "profileId"]),
+    const [{ wsToken, profileId, wsPort }, sessionData] = await Promise.all([
+      chrome.storage.local.get(["wsToken", "profileId", "wsPort"]),
       chrome.storage.session.get([
         "browserState",
         "pageStates",
@@ -127,9 +141,14 @@ async function initPopup() {
     if (wsToken) {
       tokenInputEl.value = wsToken;
     }
+    if (portInputEl) {
+      portInputEl.value = String(wsPort || 8765);
+    }
     if (profileId) {
       profileInputEl.value = profileId;
     }
+
+    await refreshCdpPermissionStatus();
 
     renderWsStatus(sessionData.wsConnected, sessionData.wsLastError);
     cachedPageStates = sessionData.pageStates || {};
@@ -147,10 +166,26 @@ async function initPopup() {
 
 saveConfigBtn.addEventListener("click", async () => {
   const wsToken = tokenInputEl.value.trim();
-  const profileId = profileInputEl.value.trim() || "AgentDev";
-  await chrome.storage.local.set({ wsToken, profileId });
+  const profileId = profileInputEl.value.trim();
+  const parsedPort = Number.parseInt(portInputEl?.value || "8765", 10);
+  const wsPort = Number.isInteger(parsedPort) && parsedPort > 0 && parsedPort < 65536 ? parsedPort : 8765;
+  await chrome.storage.local.set({ wsToken, profileId, wsPort });
   await chrome.runtime.sendMessage({ type: "ws_config_updated" });
 });
+
+if (enableCdpBtn) {
+  enableCdpBtn.addEventListener("click", async () => {
+    try {
+      const granted = await chrome.permissions.request({ permissions: ["debugger"] });
+      await refreshCdpPermissionStatus();
+      if (!granted) {
+        console.info("[SkyDiveLite] Optional debugger permission declined.");
+      }
+    } catch (error) {
+      console.error("[SkyDiveLite] Failed to request debugger permission:", error);
+    }
+  });
+}
 
 reconnectBtn.addEventListener("click", async () => {
   await chrome.runtime.sendMessage({ type: "ws_reconnect" });

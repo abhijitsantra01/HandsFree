@@ -87,7 +87,7 @@ class WebSocketBridge:
             return
 
         allowed_profile = self.settings.ALLOWED_PROFILE_ID.strip()
-        if allowed_profile and hello.profile_id != allowed_profile:
+        if allowed_profile and allowed_profile != "*" and hello.profile_id != allowed_profile:
             logger.warning(
                 "WebSocket rejected: profile_id=%r != %r",
                 hello.profile_id,

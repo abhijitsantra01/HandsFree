@@ -266,13 +266,25 @@
     </div>
   </div>
 
+  <div class="card">
+    <div class="active-header">
+      <span class="label">CDP Debugger Access</span>
+      <span id="cdp-status-pill" class="status-pill">Checking...</span>
+    </div>
+    <div class="btn-row" style="margin-top: 6px;">
+      <button id="enable-cdp-btn" class="secondary" type="button">Enable CDP (Optional)</button>
+    </div>
+  </div>
+
   <details>
     <summary>Backend Config</summary>
     <div class="config-body">
       <label class="label" for="token-input">Local Token</label>
-      <input id="token-input" type="password" placeholder="Paste SKYDIVE_LOCAL_TOKEN" />
-      <label class="label" for="profile-input">Profile ID</label>
-      <input id="profile-input" type="text" value="AgentDev" placeholder="AgentDev" />
+      <input id="token-input" type="password" placeholder="Paste SKYDIVE_LOCAL_TOKEN from .env" />
+      <label class="label" for="port-input">Backend Port</label>
+      <input id="port-input" type="number" min="1" max="65535" value="8765" placeholder="8765" />
+      <label class="label" for="profile-input">Profile ID (optional)</label>
+      <input id="profile-input" type="text" placeholder="Leave blank for any profile" />
       <div class="btn-row">
         <button id="save-config-btn" type="button">Save & Connect</button>
       </div>

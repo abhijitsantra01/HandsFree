@@ -9,7 +9,7 @@
 import { getSnapshot } from "./tab_observer.js";
 
 const LOG_PREFIX = "[SkyDiveLite:WS]";
-const WS_URL = "ws://127.0.0.1:8765/ws";
+const DEFAULT_WS_PORT = 8765;
 const PING_INTERVAL_MS = 20_000;
 const INITIAL_BACKOFF_MS = 1_000;
 const MAX_BACKOFF_MS = 30_000;
@@ -199,21 +199,28 @@ export async function connectWebSocket() {
     return;
   }
 
-  const { wsToken, profileId } = await chrome.storage.local.get([
+  const { wsToken, profileId, wsPort } = await chrome.storage.local.get([
     "wsToken",
     "profileId",
+    "wsPort",
   ]);
   if (!wsToken) {
-    await setConnectionStatus(false, "Missing wsToken in extension popup config.");
+    await setConnectionStatus(false, "Missing wsToken — open Backend Config below and paste SKYDIVE_LOCAL_TOKEN.");
     return;
   }
 
+  const parsedPort = Number.parseInt(wsPort, 10);
+  const port = Number.isInteger(parsedPort) && parsedPort > 0 && parsedPort < 65536
+    ? parsedPort
+    : DEFAULT_WS_PORT;
+  const wsUrl = `ws://127.0.0.1:${port}/ws`;
+
   manualClose = false;
-  const effectiveProfile = (profileId || "AgentDev").trim();
+  const effectiveProfile = (profileId || "default").trim();
   const manifest = chrome.runtime.getManifest();
 
   try {
-    const ws = new WebSocket(WS_URL);
+    const ws = new WebSocket(wsUrl);
     socket = ws;
 
     ws.onopen = async () => {
@@ -233,7 +240,7 @@ export async function connectWebSocket() {
       await setConnectionStatus(true, null);
       startPingTimer();
       await pushInitialSnapshots();
-      console.log(`${LOG_PREFIX} Connected to ${WS_URL} (profile=${effectiveProfile})`);
+      console.log(`${LOG_PREFIX} Connected to ${wsUrl} (profile=${effectiveProfile})`);
     };
 
     ws.onmessage = async (event) => {

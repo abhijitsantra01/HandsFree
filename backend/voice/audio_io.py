@@ -23,13 +23,18 @@ SILENCE_PEAK_THRESHOLD = 0.0005
 
 
 def _host_api_rank(host_name: str) -> int:
+    """Rank audio host APIs across Windows, macOS, and Linux."""
     upper = host_name.upper()
-    if "WASAPI" in upper:
+    # Preferred low-latency native APIs
+    if any(api in upper for api in ("WASAPI", "CORE AUDIO", "PIPEWIRE", "PULSEAUDIO")):
         return 0
-    if "DIRECTSOUND" in upper:
+    # Solid secondary APIs
+    if any(api in upper for api in ("DIRECTSOUND", "JACK")):
         return 1
-    if "MME" in upper:
+    # Legacy / fallback APIs
+    if any(api in upper for api in ("MME", "ALSA")):
         return 2
+    # Problematic raw kernel streaming API on Windows
     if "WDM-KS" in upper:
         return 4
     return 3
@@ -78,7 +83,7 @@ def rank_input_candidates(
     hostapis: list[dict[str, Any]],
     explicit_device: int | str | None = None,
     default_input_idx: int | None = None,
-    preferred_name: str = "OPPO",
+    preferred_name: str = "",
 ) -> list[dict[str, Any]]:
     """Return ordered input device candidates, deprioritizing @System32/WDM-KS."""
     valid: list[dict[str, Any]] = []
@@ -143,7 +148,7 @@ def rank_output_candidates(
     hostapis: list[dict[str, Any]],
     explicit_device: int | str | None = None,
     default_output_idx: int | None = None,
-    preferred_name: str = "OPPO",
+    preferred_name: str = "",
 ) -> list[dict[str, Any]]:
     """Return ordered output device candidates."""
     valid: list[dict[str, Any]] = []
@@ -210,7 +215,7 @@ class AudioIO:
         half_duplex: bool = False,
         input_device: int | str | None = None,
         output_device: int | str | None = None,
-        preferred_mic_name: str = "OPPO",
+        preferred_mic_name: str = "",
         preroll_ms: int = 1200,
         wake_vad_threshold: float = 0.35,
         wake_consecutive_frames: int = 1,

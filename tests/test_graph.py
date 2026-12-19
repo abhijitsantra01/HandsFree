@@ -102,7 +102,7 @@ def test_settings_defaults() -> None:
     settings = Settings(_env_file=None)
     assert settings.SKYDIVE_HOST == "127.0.0.1"
     assert settings.SKYDIVE_PORT == 8765
-    assert settings.ALLOWED_PROFILE_ID == "AgentDev"
+    assert settings.ALLOWED_PROFILE_ID == ""
 
 
 def test_browser_snapshot_and_multi_window_isolation() -> None:

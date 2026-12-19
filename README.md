@@ -1,44 +1,77 @@
 # SkyDiveLite
 
-**SkyDiveLite** is a voice-controlled browser companion that lets you navigate Chrome, control media, and interact with web apps hands-free using natural speech.
-
-Instead of clicking through menus or juggling tabs, just say what you want to do—and watch it happen on screen.
+**SkyDiveLite** is a local-first, open-source voice-controlled browser companion that lets you navigate Chromium browsers, control media, and interact with web apps hands-free using natural speech and **your own Gemini API key (BYOK)**.
 
 ---
 
-## What You Can Do
+## Supported Platforms
 
-- **Browse Hands-Free:** Open websites, switch between tabs, scroll pages, and search across your favorite sites using everyday voice commands.
-- **Control Videos & Media:** Play, pause, skip forward or back, toggle fullscreen or captions, and change playback speed or video resolution in a single request.
-- **Interact With Web Apps:** Click buttons, fill in search bars, type into fields, and work across interactive web apps like spreadsheets and dashboards.
-- **Conversational Flow:** Give follow-up instructions naturally, undo your last step if you change your mind, or let it rest quietly when you're not speaking.
+| Platform | Browsers | Status |
+| :--- | :--- | :--- |
+| **Windows 10/11** | Chrome, Brave, Edge, Chromium | Full local voice + extension |
+| **macOS** (Apple Silicon & Intel) | Chrome, Brave, Edge, Chromium | Full local voice + extension |
+| **Linux** (Ubuntu/Fedora/Arch) | Chrome, Chromium, Brave, Edge | Full local voice + extension (`libportaudio2` required for mic) |
+| **Android / iOS** | Mobile browsers | Not supported (mobile Chrome lacks MV3 desktop extensions) |
 
 ---
 
-## Things to Try & Experiment With
+## Quickstart (3 Steps, BYOK)
 
-Once you have SkyDiveLite running in Chrome, open a few tabs and test how it handles different everyday tasks:
+> **Prerequisites:** Python **3.11+** and a free or paid Gemini API key from [Google AI Studio](https://aistudio.google.com/apikey).  
+> On Debian/Ubuntu Linux, also install PortAudio once: `sudo apt install portaudio19-dev`
+
+### 1. Clone & Bootstrap
+```bash
+git clone https://github.com/<your-username>/SkyDiveLite.git
+cd SkyDiveLite
+python scripts/setup.py
+```
+This creates `.venv`, installs dependencies (`requirements.txt`), generates `.env` with a random `SKYDIVE_LOCAL_TOKEN`, and securely prompts for your `GEMINI_API_KEY`.
+
+*(Prefer CLI/backend-only without voice packages? Run `python scripts/setup.py --core-only`.)*
+
+### 2. Load the Extension (One-Time)
+1. Open `chrome://extensions` (or `brave://extensions` / `edge://extensions`).
+2. Enable **Developer mode**.
+3. Click **Load unpacked** and select the `chrome_extension/` folder.
+4. Click the **SkyDiveLite** toolbar icon → **Backend Config**:
+   - Paste the `SKYDIVE_LOCAL_TOKEN` printed by `setup.py` (also stored in `.env`).
+   - Keep **Backend Port** at `8765` (unless you changed `SKYDIVE_PORT`).
+   - Leave **Profile ID** blank to allow any browser profile.
+   - Click **Save & Connect**.
+5. *(Optional)* Click **Enable CDP (Debugger)** in the popup only if you want advanced CDP-assisted actions (accessibility tree, screenshots, canvas clicks).
+
+### 3. Start SkyDiveLite
+```bash
+python scripts/start.py
+```
+`scripts/start.py` **automatically re-executes inside `.venv`**, starts the local WebSocket bridge (`ws://127.0.0.1:8765/ws`), and launches the voice agent.
+
+Useful flags:
+- `python scripts/start.py --launch-browser` — also launches Chrome/Brave/Edge with `--silent-debugger-extension-api` (hides the debugging banner during CDP actions).
+- `python scripts/start.py --backend-only` — runs only the local FastAPI bridge without voice.
+- `python scripts/doctor.py` — checks Python, `.env`, dependencies, audio devices, and port availability.
+
+---
+
+## Things to Try
 
 - *"Open YouTube, search for indie game dev, and play the third video."*
 - *"Increase the video quality to 1080p and set the speed to 1.5x."*
 - *"Find the search bar on this page and look up Bengaluru."*
-- *"Open a blank spreadsheet and add three headers: Customer Name, Customer ID, and Status."*
-- *"Undo that last change and switch back to my previous tab."*
+- *"How many tabs do I have open?"*
+- *"Switch back to my previous tab."*
 
 ---
 
-## Setup & Launch
+## Privacy & BYOK Notice
 
-To run Chrome without the `"started debugging this browser"` infobar during CDP-assisted actions (such as screenshots or accessibility tree inspection), launch your `AgentDev` profile using `--silent-debugger-extension-api`:
-
-```powershell
-.\scripts\launch_agent_chrome.ps1
-```
-
-Or double-click / run `scripts\launch_agent_chrome.bat`.
+- Your `GEMINI_API_KEY` and `SKYDIVE_LOCAL_TOKEN` stay **100% local** in `.env` (gitignored). Never commit `.env` or share your token.
+- Password inputs, cookies, `localStorage`, and auth headers are never read or sent to any LLM.
+- **Free Tier Warning:** Google uses Gemini Live **Free Tier** data to improve its products. Do not use Free Tier keys on sensitive personal tabs (banking, private email, etc.).
 
 ---
 
-## Built for Experimentation
+## License
 
-SkyDiveLite is an experimental project designed to explore natural, voice-first browsing. Try it on your favorite websites, push it with multi-step requests, and see how far you can take hands-free web control.
+Released under the [MIT License](LICENSE).

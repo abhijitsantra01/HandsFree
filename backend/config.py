@@ -31,7 +31,7 @@ class Settings(BaseSettings):
     SKYDIVE_HOST: str = "127.0.0.1"
     SKYDIVE_PORT: int = 8765
     SKYDIVE_LOCAL_TOKEN: str = ""
-    ALLOWED_PROFILE_ID: str = "AgentDev"
+    ALLOWED_PROFILE_ID: str = ""
     ALLOWED_EXTENSION_ID: str = ""
     GEMINI_API_KEY: str = ""
     GEMINI_MODEL: str = "gemini-4-live"
@@ -48,7 +48,7 @@ class Settings(BaseSettings):
     VOICE_PREROLL_MS: int = 1200
     AUDIO_INPUT_DEVICE: int | str | None = None
     AUDIO_OUTPUT_DEVICE: int | str | None = None
-    AUDIO_PREFERRED_MIC_NAME: str = "OPPO"
+    AUDIO_PREFERRED_MIC_NAME: str = ""
 
     @field_validator("AUDIO_INPUT_DEVICE", "AUDIO_OUTPUT_DEVICE", mode="before")
     @classmethod

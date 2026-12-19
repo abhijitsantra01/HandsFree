@@ -112,21 +112,47 @@ async function syncActionBadgeAndStorage(active, label) {
   }
 }
 
-chrome.debugger.onDetach.addListener((source) => {
-  if (typeof source?.tabId === "number") {
-    const entry = debuggerPool.get(source.tabId);
-    if (entry?.detachTimer) {
-      clearTimeout(entry.detachTimer);
-    }
-    debuggerPool.delete(source.tabId);
+let debuggerListenerAttached = false;
+
+function ensureDebuggerListener() {
+  if (debuggerListenerAttached || !chrome.debugger?.onDetach) {
+    return;
   }
-});
+  chrome.debugger.onDetach.addListener((source) => {
+    if (typeof source?.tabId === "number") {
+      const entry = debuggerPool.get(source.tabId);
+      if (entry?.detachTimer) {
+        clearTimeout(entry.detachTimer);
+      }
+      debuggerPool.delete(source.tabId);
+    }
+  });
+  debuggerListenerAttached = true;
+}
+
+ensureDebuggerListener();
+if (chrome.permissions?.onAdded) {
+  chrome.permissions.onAdded.addListener((perms) => {
+    if (perms?.permissions?.includes("debugger")) {
+      ensureDebuggerListener();
+    }
+  });
+}
 
 /**
  * Attach chrome.debugger for CDP-only operations, detaching after a short
  * idle grace period (~400ms) so rapid back-to-back CDP calls don't re-attach.
  */
 async function withDebugger(tabId, fn, { bringToFront = false } = {}) {
+  const hasPermission = chrome.permissions?.contains
+    ? await chrome.permissions.contains({ permissions: ["debugger"] })
+    : Boolean(chrome.debugger);
+  if (!hasPermission || !chrome.debugger) {
+    throw new Error(
+      "CDP debugger permission is not enabled. Click 'Enable CDP (Debugger)' in the SkyDiveLite extension popup."
+    );
+  }
+  ensureDebuggerListener();
   let entry = debuggerPool.get(tabId);
   if (!entry) {
     entry = { attached: false, activeCount: 0, detachTimer: null };
