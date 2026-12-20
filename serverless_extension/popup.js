@@ -11,10 +11,9 @@ const confirmNoBtn = document.getElementById("confirm-no-btn");
 const voiceToggleBtn = document.getElementById("voice-toggle-btn");
 const muteBtn = document.getElementById("mute-btn");
 const errorLineEl = document.getElementById("error-line");
-const cdpToggle = document.getElementById("cdp-toggle");
+const voiceResponseToggle = document.getElementById("voice-response-toggle");
 const overlayToggle = document.getElementById("overlay-toggle");
-const modelLabelEl = document.getElementById("model-label");
-const graphLabelEl = document.getElementById("graph-label");
+const cdpToggle = document.getElementById("cdp-toggle");
 const openSetupLink = document.getElementById("open-setup-link");
 
 let currentVoiceState = "idle";
@@ -34,22 +33,11 @@ async function refreshAll() {
     const cfg = await getConfig();
     const missingSetup = !String(cfg.geminiApiKey || "").trim() || !cfg.micGranted;
     setupBannerEl.classList.toggle("hidden", !missingSetup);
-    cdpToggle.checked = Boolean(cfg.enableCdp);
+    voiceResponseToggle.checked = cfg.voiceResponseEnabled !== false;
     overlayToggle.checked = Boolean(cfg.showOverlay);
-    const shortModel = String(cfg.primaryModel || "models/gemini-4-live").replace(/^models\//, "");
-    modelLabelEl.textContent = shortModel;
+    cdpToggle.checked = Boolean(cfg.enableCdp);
   } catch {
     // Ignore storage read errors.
-  }
-
-  try {
-    const stats = await chrome.runtime.sendMessage({ type: "get_graph_stats" });
-    if (stats) {
-      const count = stats.tabs ?? 0;
-      graphLabelEl.textContent = `${count} ${count === 1 ? "tab" : "tabs"}`;
-    }
-  } catch {
-    graphLabelEl.textContent = "—";
   }
 
   try {
@@ -68,9 +56,6 @@ async function refreshAll() {
       muteBtn.textContent = vs.muted ? "Unmute" : "Mute";
       muteBtn.disabled = !isVoiceActive(currentVoiceState);
 
-      if (vs.model) {
-        modelLabelEl.textContent = String(vs.model).replace(/^models\//, "");
-      }
       if (vs.error && currentVoiceState === "error") {
         errorLineEl.textContent = vs.error;
         errorLineEl.classList.remove("hidden");
@@ -87,7 +72,7 @@ async function refreshAll() {
     const conf = await chrome.runtime.sendMessage({ type: "GET_PENDING_CONFIRMATION" });
     if (conf?.pending?.confirmation_id) {
       pendingConfirmationId = conf.pending.confirmation_id;
-      confirmTextEl.textContent = `Confirm high-risk action: ${conf.pending.tool}`;
+      confirmTextEl.textContent = `Confirm: ${conf.pending.tool}`;
       confirmCardEl.classList.remove("hidden");
     } else {
       pendingConfirmationId = null;
@@ -114,14 +99,19 @@ muteBtn.addEventListener("click", async () => {
   await refreshAll();
 });
 
-cdpToggle.addEventListener("change", async () => {
-  await chrome.runtime.sendMessage({ type: "SET_CDP_ENABLED", enabled: cdpToggle.checked });
-  await refreshAll();
+voiceResponseToggle.addEventListener("change", async () => {
+  const enabled = voiceResponseToggle.checked;
+  await chrome.runtime.sendMessage({ type: "SET_VOICE_RESPONSE_ENABLED", enabled });
 });
 
 overlayToggle.addEventListener("change", async () => {
-  await chrome.runtime.sendMessage({ type: "SET_SHOW_OVERLAY", enabled: overlayToggle.checked });
-  await refreshAll();
+  const enabled = overlayToggle.checked;
+  await chrome.runtime.sendMessage({ type: "SET_SHOW_OVERLAY", enabled });
+});
+
+cdpToggle.addEventListener("change", async () => {
+  const enabled = cdpToggle.checked;
+  await chrome.runtime.sendMessage({ type: "SET_CDP_ENABLED", enabled });
 });
 
 confirmYesBtn.addEventListener("click", async () => {

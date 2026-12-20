@@ -11,6 +11,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   micGranted: false,
   enableCdp: true,
   showOverlay: true,
+  voiceResponseEnabled: true,
   sleepTimeoutSec: 15,
   languageCode: "en-US",
   voiceName: "",

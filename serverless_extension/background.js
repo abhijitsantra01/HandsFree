@@ -1863,6 +1863,20 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
+  if (message?.type === "SET_VOICE_RESPONSE_ENABLED") {
+    const enabled = Boolean(message.enabled);
+    (async () => {
+      await saveConfig({ voiceResponseEnabled: enabled });
+      if (await hasOffscreenDocument()) {
+        await chrome.runtime
+          .sendMessage({ target: "offscreen", type: "OFFSCREEN_SET_VOICE_RESPONSE", enabled })
+          .catch(() => {});
+      }
+      sendResponse({ ok: true, voiceResponseEnabled: enabled });
+    })().catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+    return true;
+  }
+
   if (message?.type === "GET_PENDING_CONFIRMATION") {
     const pendingEntries = Array.from(toolRegistry._pendingConfirmations.entries());
     if (pendingEntries.length === 0) {

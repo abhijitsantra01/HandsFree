@@ -3,15 +3,15 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>SkyDiveLite Serverless</title>
+    <title>SkyDiveLite</title>
     <style>
       :root {
         color-scheme: dark;
         --bg: #0f1117;
-        --card: #181c26;
-        --border: #2a3142;
-        --text: #e6ebf5;
-        --muted: #93a0b8;
+        --card: #171b24;
+        --border: #262d3d;
+        --text: #eef2f9;
+        --muted: #8b97ae;
         --accent: #7c5cff;
         --accent-hover: #8f72ff;
         --ok: #2ecc71;
@@ -22,120 +22,166 @@
       * { box-sizing: border-box; }
       body {
         margin: 0;
-        padding: 14px;
-        width: 320px;
+        padding: 16px;
+        width: 300px;
         background: var(--bg);
         color: var(--text);
-        font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        font: 13px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       }
       header {
         display: flex;
         align-items: center;
         justify-content: space-between;
-        margin-bottom: 12px;
+        margin-bottom: 14px;
       }
       h1 {
-        font-size: 14px;
+        font-size: 15px;
         margin: 0;
-        font-weight: 600;
+        font-weight: 650;
+        letter-spacing: -0.01em;
       }
       .badge {
         font-size: 10px;
-        letter-spacing: 0.04em;
+        letter-spacing: 0.05em;
         font-weight: 700;
-        padding: 2px 8px;
+        padding: 3px 9px;
         border-radius: 999px;
-        background: rgba(147, 160, 184, 0.14);
+        background: rgba(139, 151, 174, 0.14);
         color: var(--muted);
-        border: 1px solid rgba(147, 160, 184, 0.35);
+        border: 1px solid rgba(139, 151, 174, 0.3);
       }
-      .badge.listening { background: rgba(46, 204, 113, 0.16); color: var(--ok); border-color: rgba(46, 204, 113, 0.45); }
-      .badge.connecting, .badge.reconnecting, .badge.standby { background: rgba(59, 130, 246, 0.16); color: var(--info); border-color: rgba(59, 130, 246, 0.45); }
-      .badge.muted, .badge.sleeping { background: rgba(241, 196, 15, 0.16); color: var(--warn); border-color: rgba(241, 196, 15, 0.45); }
+      .badge.listening { background: rgba(46, 204, 113, 0.15); color: var(--ok); border-color: rgba(46, 204, 113, 0.45); }
+      .badge.connecting, .badge.reconnecting, .badge.standby { background: rgba(59, 130, 246, 0.15); color: var(--info); border-color: rgba(59, 130, 246, 0.45); }
+      .badge.muted, .badge.sleeping { background: rgba(241, 196, 15, 0.15); color: var(--warn); border-color: rgba(241, 196, 15, 0.45); }
       .badge.error { background: rgba(231, 76, 60, 0.18); color: var(--err); border-color: rgba(231, 76, 60, 0.5); }
+
       .banner {
         border-radius: 10px;
-        padding: 9px 11px;
-        margin-bottom: 10px;
+        padding: 10px 12px;
+        margin-bottom: 12px;
         font-size: 12px;
         border: 1px solid var(--border);
         background: var(--card);
       }
-      .banner.warn { border-color: rgba(241, 196, 15, 0.45); background: rgba(241, 196, 15, 0.08); color: #f7dc6f; }
-      .banner.info { border-color: rgba(59, 130, 246, 0.45); background: rgba(59, 130, 246, 0.1); color: #93c5fd; }
-      .banner.confirm { border-color: rgba(231, 76, 60, 0.5); background: rgba(231, 76, 60, 0.1); color: #fca5a5; }
+      .banner.warn { border-color: rgba(241, 196, 15, 0.4); background: rgba(241, 196, 15, 0.08); color: #f7dc6f; }
+      .banner.info { border-color: rgba(59, 130, 246, 0.4); background: rgba(59, 130, 246, 0.1); color: #93c5fd; }
+      .banner.confirm { border-color: rgba(231, 76, 60, 0.45); background: rgba(231, 76, 60, 0.1); color: #fca5a5; }
       .banner .banner-actions { display: flex; gap: 6px; margin-top: 8px; }
       .hidden { display: none !important; }
+
       .btn-row {
         display: flex;
-        gap: 6px;
-        margin-bottom: 10px;
+        gap: 8px;
+        margin-bottom: 12px;
       }
       button {
         width: 100%;
-        padding: 8px 10px;
-        border-radius: 8px;
+        padding: 9px 12px;
+        border-radius: 9px;
         border: 1px solid rgba(124, 92, 255, 0.5);
         background: var(--accent);
         color: #fff;
         font-weight: 600;
-        font-size: 12px;
+        font-size: 12.5px;
         cursor: pointer;
+        transition: background 0.15s ease, opacity 0.15s ease;
       }
       button:hover { background: var(--accent-hover); }
       button.secondary {
-        background: #222938;
+        background: #202634;
         border-color: var(--border);
         color: var(--text);
       }
-      button.secondary:hover { background: #2a3245; }
+      button.secondary:hover { background: #283042; }
       button.danger {
         background: rgba(231, 76, 60, 0.2);
-        border-color: rgba(231, 76, 60, 0.5);
+        border-color: rgba(231, 76, 60, 0.45);
         color: #fecaca;
       }
-      button:disabled { opacity: 0.6; cursor: default; }
+      button:disabled { opacity: 0.5; cursor: default; }
+
+      .error-line {
+        font-size: 11.5px;
+        color: var(--err);
+        margin: -4px 0 10px;
+      }
+
       .card {
         background: var(--card);
         border: 1px solid var(--border);
-        border-radius: 10px;
-        padding: 8px 12px;
-        margin-bottom: 10px;
+        border-radius: 12px;
+        padding: 4px 12px;
+        margin-bottom: 12px;
       }
       .toggle-row {
         display: flex;
         align-items: center;
         justify-content: space-between;
-        padding: 5px 0;
+        padding: 10px 0;
+        cursor: pointer;
+        user-select: none;
       }
       .toggle-row + .toggle-row {
-        border-top: 1px solid rgba(255, 255, 255, 0.05);
+        border-top: 1px solid rgba(255, 255, 255, 0.06);
       }
-      .toggle-label { font-size: 12px; color: var(--text); }
-      input[type="checkbox"] {
-        accent-color: var(--accent);
+      .toggle-label {
+        font-size: 13px;
+        font-weight: 500;
+        color: var(--text);
+      }
+
+      /* Smooth Pill Toggle Switch */
+      .switch {
+        position: relative;
+        display: inline-block;
+        width: 38px;
+        height: 22px;
+        flex-shrink: 0;
+      }
+      .switch input {
+        opacity: 0;
+        width: 0;
+        height: 0;
+        position: absolute;
+      }
+      .slider {
+        position: absolute;
+        inset: 0;
+        background: #2b3345;
+        border: 1px solid #394359;
+        border-radius: 999px;
+        transition: background 0.18s ease, border-color 0.18s ease;
+      }
+      .slider::before {
+        content: "";
+        position: absolute;
         width: 16px;
         height: 16px;
-        cursor: pointer;
+        left: 2px;
+        top: 2px;
+        border-radius: 50%;
+        background: #cbd5e1;
+        transition: transform 0.18s ease, background 0.18s ease;
       }
-      .error-line {
-        font-size: 11px;
-        color: var(--err);
-        margin: -4px 0 8px;
+      .switch input:checked + .slider {
+        background: var(--accent);
+        border-color: var(--accent);
       }
+      .switch input:checked + .slider::before {
+        transform: translateX(16px);
+        background: #ffffff;
+      }
+      .switch input:focus-visible + .slider {
+        box-shadow: 0 0 0 2px rgba(124, 92, 255, 0.45);
+      }
+
       footer {
-        border-top: 1px solid var(--border);
-        padding-top: 8px;
-        font-size: 11px;
-        color: var(--muted);
-        display: flex;
-        flex-direction: column;
-        gap: 4px;
-      }
-      .footer-row {
         display: flex;
         justify-content: space-between;
         align-items: center;
+        font-size: 11.5px;
+        color: var(--muted);
+        padding-top: 2px;
       }
       .link-btn {
         background: none;
@@ -143,7 +189,7 @@
         color: #a792ff;
         padding: 0;
         width: auto;
-        font-size: 11px;
+        font-size: 11.5px;
         font-weight: 600;
         cursor: pointer;
       }
@@ -152,23 +198,23 @@
   </head>
   <body>
     <header>
-      <h1>SkyDiveLite Serverless</h1>
+      <h1>SkyDiveLite</h1>
       <span class="badge idle" id="status-badge">IDLE</span>
     </header>
 
     <div id="setup-banner" class="banner warn hidden">
-      <div>Finish setup (Gemini API key &amp; microphone) to enable voice control.</div>
+      <div>Add your API key and allow microphone access to start.</div>
       <div class="banner-actions">
         <button id="banner-setup-btn" type="button">Open Setup</button>
       </div>
     </div>
 
     <div id="standby-banner" class="banner info hidden">
-      Paused after inactivity — press <strong>Start</strong> or <strong>Alt+Shift+S</strong>.
+      Paused — press <strong>Start</strong> or <strong>Alt+Shift+S</strong>.
     </div>
 
     <div id="confirm-card" class="banner confirm hidden">
-      <div id="confirm-text">Confirm high-risk action?</div>
+      <div id="confirm-text">Confirm this action?</div>
       <div class="banner-actions">
         <button id="confirm-yes-btn" type="button">Confirm</button>
         <button id="confirm-no-btn" class="danger" type="button">Cancel</button>
@@ -177,31 +223,38 @@
 
     <div class="btn-row">
       <button id="voice-toggle-btn" type="button">Start Listening</button>
-      <button id="mute-btn" class="secondary" type="button" style="max-width: 92px;">Mute</button>
+      <button id="mute-btn" class="secondary" type="button" style="max-width: 84px;">Mute</button>
     </div>
 
     <div id="error-line" class="error-line hidden"></div>
 
     <div class="card">
-      <div class="toggle-row">
-        <span class="toggle-label">CDP Assist (Trusted Input &amp; Vision)</span>
-        <input id="cdp-toggle" type="checkbox" checked />
-      </div>
-      <div class="toggle-row">
-        <span class="toggle-label">Thinking Orb Overlay</span>
-        <input id="overlay-toggle" type="checkbox" checked />
-      </div>
+      <label class="toggle-row" for="voice-response-toggle">
+        <span class="toggle-label">Voice Replies</span>
+        <span class="switch">
+          <input id="voice-response-toggle" type="checkbox" checked />
+          <span class="slider"></span>
+        </span>
+      </label>
+      <label class="toggle-row" for="overlay-toggle">
+        <span class="toggle-label">Thinking Orb</span>
+        <span class="switch">
+          <input id="overlay-toggle" type="checkbox" checked />
+          <span class="slider"></span>
+        </span>
+      </label>
+      <label class="toggle-row" for="cdp-toggle">
+        <span class="toggle-label">Deep Control</span>
+        <span class="switch">
+          <input id="cdp-toggle" type="checkbox" checked />
+          <span class="slider"></span>
+        </span>
+      </label>
     </div>
 
     <footer>
-      <div class="footer-row">
-        <span id="model-label">gemini-4-live</span>
-        <span id="graph-label">0 tabs</span>
-      </div>
-      <div class="footer-row">
-        <span>Alt+Shift+S • Alt+Shift+M</span>
-        <button id="open-setup-link" class="link-btn" type="button">Setup / API Key</button>
-      </div>
+      <span id="shortcut-hint">Alt+Shift+S</span>
+      <button id="open-setup-link" class="link-btn" type="button">Settings</button>
     </footer>
 
     <script type="module" src="popup.js"></script>

@@ -56,6 +56,7 @@ const cancelledCallIds = new Set();
 let pendingToolCalls = 0;
 
 // Deterministic silent-ack audio suppression for routine micro-action turns
+let voiceResponseEnabled = true;
 let turnToolResults = [];
 let shouldSuppressTurnAudio = false;
 let silentTurnLogged = false;
@@ -507,10 +508,12 @@ async function handleServerMessage(ws, epoch, rawData) {
         const inline = part.inlineData;
         if (inline?.data && String(inline.mimeType || "").startsWith("audio/")) {
           sessionManager.touchActivity();
-          if (shouldSuppressTurnAudio) {
+          if (!voiceResponseEnabled || shouldSuppressTurnAudio) {
             if (!silentTurnLogged) {
               silentTurnLogged = true;
-              console.log(`[SkyDive SilentTurn ${ts()}] Suppressed routine tool ack audio.`);
+              console.log(
+                `[SkyDive SilentTurn ${ts()}] Suppressed audio (${!voiceResponseEnabled ? "voice response OFF" : "routine tool ack"}).`
+              );
             }
             continue;
           }
@@ -546,6 +549,12 @@ async function connectGeminiLive({ isReconnect = false, overrideConfig = null } 
 
   const sleepTimeoutSec = clampSleepTimeoutSec(cfg.sleepTimeoutSec);
   sessionManager.setDeepSleepTimeoutMs(sleepTimeoutSec * 1000);
+  // Respect live voiceResponseEnabled toggled via OFFSCREEN_SET_VOICE_RESPONSE
+  if (lastSessionConfig && typeof lastSessionConfig.voiceResponseEnabled === "boolean") {
+    voiceResponseEnabled = lastSessionConfig.voiceResponseEnabled;
+  } else {
+    voiceResponseEnabled = cfg.voiceResponseEnabled !== false;
+  }
 
   if (!isReconnect) {
     modelChain = resolveModelChain(cfg.primaryModel, cfg.fallbackModel);
@@ -713,6 +722,21 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message.type === "OFFSCREEN_SET_MUTE") {
     sessionManager.setMuted(Boolean(message.muted));
     sendResponse({ ok: true, muted: sessionManager.muted });
+    return false;
+  }
+
+  if (message.type === "OFFSCREEN_SET_VOICE_RESPONSE") {
+    voiceResponseEnabled = Boolean(message.enabled);
+    if (lastSessionConfig) {
+      lastSessionConfig.voiceResponseEnabled = voiceResponseEnabled;
+    } else {
+      lastSessionConfig = { voiceResponseEnabled };
+    }
+    if (!voiceResponseEnabled) {
+      stopPlaybackImmediately();
+    }
+    console.log(`[SkyDive VoiceResponse ${ts()}] ${voiceResponseEnabled ? "ON" : "OFF (silent background execution)"}`);
+    sendResponse({ ok: true, voiceResponseEnabled });
     return false;
   }
 

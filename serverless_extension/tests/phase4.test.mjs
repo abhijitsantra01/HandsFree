@@ -22,9 +22,10 @@ test("manifest.json defines Phase 4 commands, keeps debugger in permissions, no 
   assert.equal(manifest.commands["toggle-mute"].suggested_key.default, "Alt+Shift+M");
 });
 
-test("DEFAULT_CONFIG includes showOverlay: true, enableCdp: true, sleepTimeoutSec: 15", () => {
+test("DEFAULT_CONFIG includes showOverlay: true, enableCdp: true, voiceResponseEnabled: true, sleepTimeoutSec: 15", () => {
   assert.equal(DEFAULT_CONFIG.showOverlay, true);
   assert.equal(DEFAULT_CONFIG.enableCdp, true);
+  assert.equal(DEFAULT_CONFIG.voiceResponseEnabled, true);
   assert.equal(DEFAULT_CONFIG.sleepTimeoutSec, 15);
   assert.equal(clampSleepTimeoutSec(1), 5);
   assert.equal(clampSleepTimeoutSec(999), 300);
