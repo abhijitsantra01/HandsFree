@@ -26,8 +26,8 @@
   }
 
   const LOG_PREFIX = "[SkyDiveLite:Content]";
-  const DEBOUNCE_MS = 250;
-  const MAX_WAIT_MS = 1000;
+  const DEBOUNCE_MS = 1000;
+  const MAX_WAIT_MS = 2500;
   const IGNORED_ATTRIBUTES = new Set(["style", "class", "data-skydive-id"]);
 
   let lastUrl = window.location.href;
@@ -142,7 +142,6 @@
           childList: true,
           subtree: true,
           attributes: true,
-          characterData: true,
         });
         observerActive = true;
       }

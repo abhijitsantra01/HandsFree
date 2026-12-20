@@ -9,6 +9,7 @@ import { VadGate } from "./voice/vad_gate.js";
 import {
   SessionManager,
   SessionState,
+  computeReconnectDelay,
   computeShouldSuppressTurnAudio,
 } from "./voice/session_manager.js";
 import { buildFunctionDeclarations } from "./voice/tool_registry.js";
@@ -70,11 +71,21 @@ function resetTurnAudioGate() {
 // Sleep & auto-wake state (keeps mic + local VAD running with zero WS traffic)
 const MAX_WAKE_QUEUE_FRAMES = 160; // ~5 seconds @ 32 ms/frame
 const KEEPALIVE_INTERVAL_MS = 20000;
+const RETRY_DELAY_MS = 250;
 let wakeAudioQueue = [];
 let wakeSpeechEndedDuringConnect = false;
 let usedResumptionHandle = false;
 let sleepCheckTimer = null;
 let keepaliveTimer = null;
+let reconnectTimer = null;
+let reconnectAttempts = 0;
+
+function clearReconnectTimer() {
+  if (reconnectTimer !== null) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+}
 
 function ts() {
   return new Date().toISOString().slice(11, 23);
@@ -82,8 +93,14 @@ function ts() {
 
 function startKeepalive() {
   stopKeepalive();
+  // Only keep SW warm while actively listening/connecting/reconnecting (NOT while sleeping or idle).
   keepaliveTimer = setInterval(() => {
-    if (sessionManager.state !== SessionState.IDLE) {
+    const st = sessionManager.state;
+    if (
+      st === SessionState.LISTENING ||
+      st === SessionState.CONNECTING ||
+      st === SessionState.RECONNECTING
+    ) {
       chrome.runtime.sendMessage({ type: "OFFSCREEN_KEEPALIVE" }).catch(() => {});
     }
   }, KEEPALIVE_INTERVAL_MS);
@@ -135,19 +152,23 @@ function stopPlaybackImmediately() {
   vadGate.setModelSpeaking(false);
 }
 
-function ensurePlaybackContext() {
+async function ensurePlaybackContext() {
   if (!playbackCtx) {
     playbackCtx = new AudioContext({ sampleRate: OUTPUT_SAMPLE_RATE });
     nextPlayTime = playbackCtx.currentTime;
   }
   if (playbackCtx.state === "suspended") {
-    playbackCtx.resume().catch(() => {});
+    try {
+      await playbackCtx.resume();
+    } catch {
+      // Ignore autoplay/resume errors.
+    }
   }
   return playbackCtx;
 }
 
-function enqueuePcmAudio(base64Data, mimeType) {
-  const ctx = ensurePlaybackContext();
+async function enqueuePcmAudio(base64Data, mimeType) {
+  const ctx = await ensurePlaybackContext();
   const rate = parsePcmRate(mimeType, OUTPUT_SAMPLE_RATE);
   const rawBytes = base64ToBytes(base64Data);
   const floatData = pcm16ToFloat32(rawBytes);
@@ -196,17 +217,21 @@ function startSleepTimer() {
 }
 
 function enterSleepMode(reason = "enter_sleep") {
+  clearReconnectTimer();
   stopSleepTimer();
+  stopKeepalive();
   sessionEpoch = sessionManager.nextEpoch();
   setupComplete = false;
   closeActiveSocket();
   stopPlaybackImmediately();
+  if (playbackCtx && playbackCtx.state === "running") {
+    playbackCtx.suspend().catch(() => {});
+  }
   vadGate.resetAll();
   pendingToolCalls = 0;
   wakeAudioQueue = [];
   wakeSpeechEndedDuringConnect = false;
   sessionManager.enterSleep(reason);
-  startKeepalive();
   console.log(`[SkyDive Sleep ${ts()}] Entered zero-token SLEEP (${reason}); listening locally for wake speech.`);
 }
 
@@ -463,6 +488,8 @@ async function handleServerMessage(ws, epoch, rawData) {
 
   if (msg.setupComplete !== undefined) {
     setupComplete = true;
+    reconnectAttempts = 0;
+    clearReconnectTimer();
     sessionManager.onSetupComplete(currentModelConfig?.wireModel);
     startSleepTimer();
     startKeepalive();
@@ -559,7 +586,10 @@ async function connectGeminiLive({ isReconnect = false, overrideConfig = null } 
   if (!isReconnect) {
     modelChain = resolveModelChain(cfg.primaryModel, cfg.fallbackModel);
     modelIndex = 0;
+    reconnectAttempts = 0;
   }
+
+  clearReconnectTimer();
 
   const wireModel = modelChain[modelIndex] || modelChain[0];
   currentModelConfig = resolveModelConfig(wireModel, { thinkingLevel: cfg.thinkingLevel });
@@ -635,25 +665,36 @@ async function connectGeminiLive({ isReconnect = false, overrideConfig = null } 
     if (epoch !== sessionEpoch) return;
     socket = null;
 
-    // Stale resumption handle recovery: if handshake failed before setupComplete while
-    // using a saved handle, clear it and retry once immediately with a fresh session.
+    // Stale resumption handle recovery: small delay before retrying a fresh session.
     if (!setupComplete && usedResumptionHandle) {
       console.warn(
-        `[SkyDive Wake ${ts()}] Resumption handle rejected (code=${event.code}); clearing handle and retrying fresh session.`
+        `[SkyDive Wake ${ts()}] Resumption handle rejected (code=${event.code}); clearing handle and retrying fresh session in ${RETRY_DELAY_MS}ms.`
       );
       sessionManager.lastHandle = null;
       usedResumptionHandle = false;
-      connectGeminiLive({ isReconnect: true, overrideConfig: lastSessionConfig });
+      clearReconnectTimer();
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        if (epoch === sessionEpoch && !sessionManager.manualStop) {
+          connectGeminiLive({ isReconnect: true, overrideConfig: lastSessionConfig });
+        }
+      }, RETRY_DELAY_MS);
       return;
     }
 
     // Retry once on fallbackModel if handshake failed before setupComplete.
     if (!setupComplete && modelIndex + 1 < modelChain.length) {
       console.warn(
-        `${LOG} ${currentModelConfig.wireModel} failed before setupComplete (code=${event.code}); falling back to ${modelChain[modelIndex + 1]}`
+        `${LOG} ${currentModelConfig.wireModel} failed before setupComplete (code=${event.code}); falling back to ${modelChain[modelIndex + 1]} in ${RETRY_DELAY_MS}ms`
       );
       modelIndex += 1;
-      connectGeminiLive({ isReconnect: true, overrideConfig: lastSessionConfig });
+      clearReconnectTimer();
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        if (epoch === sessionEpoch && !sessionManager.manualStop) {
+          connectGeminiLive({ isReconnect: true, overrideConfig: lastSessionConfig });
+        }
+      }, RETRY_DELAY_MS);
       return;
     }
 
@@ -662,13 +703,32 @@ async function connectGeminiLive({ isReconnect = false, overrideConfig = null } 
       enterSleepMode("gemini_1008_inactivity");
       return;
     }
-    if (info.shouldReconnect) {
-      setTimeout(() => {
-        if (epoch === sessionEpoch) {
+    if (info.shouldReconnect && !sessionManager.manualStop) {
+      const delayMs = computeReconnectDelay(reconnectAttempts);
+      if (delayMs === null) {
+        console.warn(`[SkyDive Reconnect ${ts()}] Max reconnect attempts reached; entering error state.`);
+        stopKeepalive();
+        stopSleepTimer();
+        stopPlaybackImmediately();
+        stopMicCapture();
+        sessionManager.transitionTo(
+          SessionState.ERROR,
+          "max_reconnects_exceeded",
+          "Connection lost after multiple retries. Click Start to reconnect."
+        );
+        return;
+      }
+      reconnectAttempts += 1;
+      console.log(`[SkyDive Reconnect ${ts()}] Attempt ${reconnectAttempts} in ${delayMs}ms...`);
+      clearReconnectTimer();
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        if (epoch === sessionEpoch && !sessionManager.manualStop) {
           connectGeminiLive({ isReconnect: true, overrideConfig: lastSessionConfig });
         }
-      }, 1000);
+      }, delayMs);
     } else {
+      clearReconnectTimer();
       stopKeepalive();
       stopSleepTimer();
       stopPlaybackImmediately();
@@ -682,6 +742,8 @@ function stopSession({ sleep = false } = {}) {
     enterSleepMode("enter_sleep");
     return;
   }
+  clearReconnectTimer();
+  reconnectAttempts = 0;
   stopKeepalive();
   stopSleepTimer();
   sessionEpoch = sessionManager.nextEpoch();

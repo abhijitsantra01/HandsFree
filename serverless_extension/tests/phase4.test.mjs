@@ -56,3 +56,16 @@ test("standby close event produces non-error standby state", () => {
   assert.equal(info.nextState, SessionState.STANDBY);
   assert.equal(info.shouldReconnect, false);
 });
+
+test("performance safeguards: active-tab observer, RAM graph, and targeted overlay", async () => {
+  const contentSrc = await readFile(path.join(EXT_ROOT, "content.js"), "utf8");
+  assert.ok(contentSrc.includes("DEBOUNCE_MS = 1000"));
+  assert.ok(contentSrc.includes("MAX_WAIT_MS = 2500"));
+  assert.ok(!contentSrc.includes("characterData: true"));
+
+  const bgSrc = await readFile(path.join(EXT_ROOT, "background.js"), "utf8");
+  assert.ok(bgSrc.includes("let observedTabId = null;"));
+  assert.ok(bgSrc.includes("let lastOverlayTabId = null;"));
+  assert.ok(bgSrc.includes("PAGE_TOOLS_NEEDING_SNAPSHOT"));
+  assert.ok(!bgSrc.includes("Failed to store ${message.type}:"));
+});

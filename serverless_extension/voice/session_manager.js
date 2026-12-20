@@ -14,6 +14,18 @@ export const SessionState = Object.freeze({
 });
 
 export const DEFAULT_DEEP_SLEEP_TIMEOUT_MS = 15000; // Default 15s inactivity auto-sleep
+export const BACKOFF_DELAYS_MS = Object.freeze([1000, 2000, 4000, 8000, 15000]);
+export const MAX_RECONNECT_ATTEMPTS = BACKOFF_DELAYS_MS.length;
+
+/**
+ * Exponential backoff delay for reconnect attempt (0-indexed).
+ * Returns null once MAX_RECONNECT_ATTEMPTS is exceeded.
+ */
+export function computeReconnectDelay(attempt) {
+  const idx = Math.max(0, Number(attempt) || 0);
+  if (idx >= MAX_RECONNECT_ATTEMPTS) return null;
+  return BACKOFF_DELAYS_MS[idx];
+}
 
 /**
  * Pure helper: suppress Gemini's post-tool spoken ack ONLY when the turn executed

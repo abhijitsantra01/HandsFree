@@ -16,10 +16,13 @@ import {
   VadGate,
 } from "../voice/vad_gate.js";
 import {
+  BACKOFF_DELAYS_MS,
   DEFAULT_DEEP_SLEEP_TIMEOUT_MS,
+  MAX_RECONNECT_ATTEMPTS,
   SessionManager,
   SessionState,
   classifyCloseEvent,
+  computeReconnectDelay,
   computeShouldSuppressTurnAudio,
 } from "../voice/session_manager.js";
 import {
@@ -357,4 +360,16 @@ test("VadGate.processWakeFrame ignores brief clicks and wakes on sustained speec
   const wakeEvt = vad.processWakeFrame(loud, (now += 32));
   assert.equal(wakeEvt.wakeTriggered, true);
   assert.equal(wakeEvt.frames.length, 19);
+});
+
+test("computeReconnectDelay applies exponential backoff and caps at 5 attempts", () => {
+  assert.deepEqual(BACKOFF_DELAYS_MS, [1000, 2000, 4000, 8000, 15000]);
+  assert.equal(MAX_RECONNECT_ATTEMPTS, 5);
+  assert.equal(computeReconnectDelay(0), 1000);
+  assert.equal(computeReconnectDelay(1), 2000);
+  assert.equal(computeReconnectDelay(2), 4000);
+  assert.equal(computeReconnectDelay(3), 8000);
+  assert.equal(computeReconnectDelay(4), 15000);
+  assert.equal(computeReconnectDelay(5), null);
+  assert.equal(computeReconnectDelay(99), null);
 });

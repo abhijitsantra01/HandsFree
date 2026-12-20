@@ -1503,6 +1503,8 @@ async function stopVoiceListening({ sleep = false } = {}) {
     reason: sleep ? "enter_sleep" : "stop_listening",
   };
   await updateVoiceBadge();
+  await syncObservedTab();
+  await hideOverlayEverywhere();
   return { ok: true, state: voiceState.state };
 }
 
@@ -1540,18 +1542,50 @@ async function handleBridgeCommand(action, params = {}) {
   return executeBrowserAction(action, params);
 }
 
-async function broadcastLocalReady() {
-  try {
-    const tabs = await chrome.tabs.query({});
-    for (const tab of tabs) {
-      if (typeof tab?.id !== "number") continue;
-      chrome.tabs
-        .sendMessage(tab.id, { type: "SKYDIVE_CONN_STATE", connected: true })
-        .catch(() => {});
+let observedTabId = null;
+let lastOverlayTabId = null;
+
+function isVoiceObservationActive() {
+  return voiceState.state === "listening" || voiceState.state === "connecting";
+}
+
+async function syncObservedTab({ targetTabId = null } = {}) {
+  const shouldObserve = isVoiceObservationActive();
+  let nextTabId = null;
+
+  if (shouldObserve) {
+    if (typeof targetTabId === "number") {
+      nextTabId = targetTabId;
+    } else {
+      try {
+        const [activeTab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+        if (activeTab && typeof activeTab.id === "number" && !isRestrictedUrl(activeTab.url || activeTab.pendingUrl || "")) {
+          nextTabId = activeTab.id;
+        }
+      } catch {
+        nextTabId = null;
+      }
     }
-  } catch {
-    // Ignore tab query errors during startup.
   }
+
+  if (observedTabId !== null && observedTabId !== nextTabId) {
+    const prevId = observedTabId;
+    chrome.tabs
+      .sendMessage(prevId, { type: "SKYDIVE_CONN_STATE", connected: false })
+      .catch(() => {});
+  }
+
+  observedTabId = nextTabId;
+  if (observedTabId !== null) {
+    chrome.tabs
+      .sendMessage(observedTabId, { type: "SKYDIVE_CONN_STATE", connected: true })
+      .catch(() => {});
+  }
+}
+
+async function broadcastLocalReady() {
+  // Optimized: only observe the active normal tab while voice is listening/connecting.
+  await syncObservedTab();
 }
 
 async function hydrateGraphFromObserver({ forceHydrate = false } = {}) {
@@ -1588,19 +1622,14 @@ function ensureInitialized() {
 }
 
 async function hideOverlayEverywhere() {
+  const targetId = lastOverlayTabId ?? aiThinkingState.tabId;
+  lastOverlayTabId = null;
   activeOverlayTasks.clear();
   aiThinkingState = { active: false, label: "Idle", tabId: null };
-  try {
-    const tabs = await chrome.tabs.query({});
-    for (const tab of tabs) {
-      if (typeof tab?.id !== "number") continue;
-      if (isRestrictedUrl(tab.url || tab.pendingUrl || "")) continue;
-      chrome.tabs
-        .sendMessage(tab.id, { type: "SKYDIVE_OVERLAY", active: false })
-        .catch(() => {});
-    }
-  } catch {
-    // Ignore tab query errors.
+  if (typeof targetId === "number") {
+    chrome.tabs
+      .sendMessage(targetId, { type: "SKYDIVE_OVERLAY", active: false })
+      .catch(() => {});
   }
 }
 
@@ -1610,7 +1639,10 @@ async function syncToolOverlay(active, label) {
     if (!active) await hideOverlayEverywhere();
     return;
   }
-  await executeBrowserAction("set_ai_status", { active, label });
+  const res = await executeBrowserAction("set_ai_status", { active, label });
+  if (active && typeof res?.data?.tab_id === "number") {
+    lastOverlayTabId = res.data.tab_id;
+  }
 }
 
 let contextSyncTimer = null;
@@ -1651,8 +1683,32 @@ function scheduleContextSync() {
   }, 400);
 }
 
+const PAGE_TOOLS_NEEDING_SNAPSHOT = new Set([
+  "get_page_summary",
+  "read_page_content",
+  "list_page_items",
+  "find_elements",
+  "click_element",
+  "type_text",
+]);
+
 async function executeTool(name, args = {}) {
   await ensureInitialized();
+
+  // On-demand fallback: if GraphManager RAM has no snapshot for the target tab yet,
+  // refresh it right before running page-level tools.
+  if (PAGE_TOOLS_NEEDING_SNAPSHOT.has(name)) {
+    const targetTabId =
+      typeof args?.tab_id === "number" ? args.tab_id : graphManager.graph.active_tab_id;
+    if (typeof targetTabId === "number" && !graphManager.graph.pages[targetTabId]) {
+      try {
+        await executeBrowserAction("refresh_page_state", { tab_id: targetTabId });
+      } catch {
+        // Ignore restricted/closed tabs; tool itself will report clearly.
+      }
+    }
+  }
+
   const isUiTool = !["get_tab_count", "get_all_tabs", "get_active_tab", "stop_listening", "enter_sleep"].includes(name);
   if (isUiTool) {
     await syncToolOverlay(true, formatOverlayLabel(name, args));
@@ -1708,7 +1764,10 @@ chrome.runtime.onStartup.addListener(async () => {
   await hydrateGraphFromObserver({ forceHydrate: true });
 });
 
-chrome.tabs.onActivated.addListener(() => {
+chrome.tabs.onActivated.addListener((activeInfo) => {
+  if (typeof activeInfo?.tabId === "number") {
+    syncObservedTab({ targetTabId: activeInfo.tabId }).catch(() => {});
+  }
   scheduleContextSync();
 });
 
@@ -1839,6 +1898,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       reason: message.reason || "",
     };
     updateVoiceBadge();
+    syncObservedTab().catch(() => {});
     if (
       voiceState.state === "idle" ||
       voiceState.state === "standby" ||
@@ -1947,7 +2007,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message?.type === "get_conn_state") {
-    sendResponse({ connected: isBridgeReady() });
+    const active = isVoiceObservationActive() && sender.tab?.id === observedTabId;
+    sendResponse({ connected: Boolean(active) });
     return false;
   }
 
@@ -1990,51 +2051,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return false;
   }
 
-  // Route incremental page state straight into the in-memory GraphManager.
+  // Keep live page snapshots strictly in GraphManager RAM (no chrome.storage.session IPC rewrite storm).
   sendLocalEvent(message.type, message.payload, tabId);
-
-  (async () => {
-    try {
-      const result = await chrome.storage.session.get([
-        PAGE_STATES_KEY,
-        PAGE_SNAPSHOTS_KEY,
-      ]);
-      const pageStates = result[PAGE_STATES_KEY] || {};
-      const pageSnapshots = result[PAGE_SNAPSHOTS_KEY] || {};
-      const payload = message.payload;
-
-      const elementCount =
-        message.type === "page_snapshot"
-          ? Object.keys(payload.elements || {}).length
-          : payload.element_count ?? pageStates[tabId]?.element_count ?? 0;
-
-      const headingCount =
-        message.type === "page_snapshot"
-          ? (payload.headings || []).length
-          : payload.heading_count ?? pageStates[tabId]?.heading_count ?? 0;
-
-      pageStates[tabId] = {
-        tab_id: tabId,
-        nav_gen: payload.nav_gen,
-        title: payload.title ?? "",
-        url: payload.url ?? "",
-        element_count: elementCount,
-        heading_count: headingCount,
-        last_updated_ms: payload.last_updated_ms ?? Date.now(),
-      };
-
-      if (message.type === "page_snapshot") {
-        pageSnapshots[tabId] = payload;
-      }
-
-      await chrome.storage.session.set({
-        [PAGE_STATES_KEY]: pageStates,
-        [PAGE_SNAPSHOTS_KEY]: pageSnapshots,
-      });
-    } catch (error) {
-      console.error(`${LOG_PREFIX} Failed to store ${message.type}:`, error);
-    }
-  })();
 
   return false;
 });
