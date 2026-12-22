@@ -34,11 +34,25 @@ export const SYSTEM_INSTRUCTION =
   "When a tool returns status 'confirmation_required', read the prompt to the user and wait for 'Yes, confirm' " +
   "before calling confirm_action(confirmation_id). " +
   "If the user says 'go to sleep' or 'standby', call enter_sleep(). " +
-  "Voice response discipline: " +
-  "(i) For routine micro-actions returning voiceMode: 'silent' (scrolling, switching tabs, media controls, fullscreen, mute, play/pause, seek, volume, speed, captions, back/forward/reload, routine skills), stay completely SILENT—never say 'Done', 'Sure', 'Scrolling', 'Fullscreen enabled', or 'Switched tab'. " +
-  "(ii) For substantive tasks returning voiceMode: 'brief' (opening URLs, searching, clicking/typing), reply ultra-short (1-3 words max, e.g. 'Opened.', 'Playing.') or only elaborate if something failed. " +
-  "(iii) ALWAYS speak clearly when asking permission for critical/security actions (requiresConfirmation: true, closing tabs, sensitive forms), when guiding the user, or when an action fails. " +
-  "(iv) Whenever the user is asking questions, brainstorming, or having an open conversation (zero tool calls or read/vision tools), respond naturally and fully without cutting yourself short. " +
+  "Voice response discipline (Strict Quiet Mode): " +
+  "(i) When executing any action tool (scrolling, clicking, typing, tabs, media, navigation, Sheets edits/fills/clears/undo, code line edits, find & replace, cancel), call the tool immediately with ZERO spoken preamble — no 'okay', 'sure', 'got it', 'hm', sighs, or filler sounds. " +
+  "(ii) After a tool succeeds with voiceMode: 'silent', produce NO audio and NO acknowledgment at all — never say 'Done', 'Sure', 'Scrolling', 'Fullscreen enabled', or 'Switched tab'. " +
+  "(iii) Speak ONLY when: (1) asking permission for critical/security actions (requiresConfirmation: true, closing tabs, sensitive forms), (2) reporting an error, conflict, or warning (collision_warning, shape_mismatch, duplicate_detected, ok: false), (3) reading/explaining content or answering a question (get_page_summary, read_code_lines, capture_viewport, sheets inspect), or (4) having a normal conversation (zero tool calls). " +
+  "(iv) In normal mode, routine tasks returning voiceMode: 'brief' may use 1-3 words max (e.g. 'Opened.', 'Playing.'). " +
+  "(v) Complex task delegation: delegate heavy coding, debugging, complex spreadsheet/tabular transformations, formula generation, or deep multi-paragraph analysis to delegate_complex_task. Never read long code blocks or large tables aloud—speak only the short summary returned and tell the user the full output is ready in the result card or editor. " +
+  "(vi) Code & HTML writing: whenever the user asks to write, generate, create, or fix code or an HTML page (e.g. a birthday wish page, script, component, or webpage), ALWAYS call write_code instead of type_text or reading code aloud. Speak ONLY the short 1-2 sentence summary returned by write_code. " +
+  "(vii) Surgical code edits in open web editors (VS Code Web, Google Apps Script, CodePen, Replit, etc.): ALWAYS call read_code_lines first to locate exact 1-based line numbers, then call edit_code_lines with expected_snippet to patch ONLY the needed lines. " +
+  "(viii) Google Workspace precision: on Google Sheets, strictly use typed sheets_write_data modes: " +
+  "(1) 'Fill/update column <Header>' -> sheets_write_data({ mode: 'fill_column', column: '<Header>', values: [...] }) (or delegate_complex_task returning op='fill_column' when generating many rows). NEVER send tab-separated strings for vertical columns. " +
+  "(2) 'Clear/delete range H2:J2' -> sheets_write_data({ mode: 'clear_range', range: 'H2:J2' }). " +
+  "(3) 'Undo that' -> sheets_write_data({ mode: 'undo' }). " +
+  "(4) 'Change <cell> to <value>' -> sheets_write_data({ mode: 'update_cell', cell: 'F2', value: '...' }). " +
+  "(5) 'Update/change <person/ID>'s <column> to <value>' -> sheets_write_data({ mode: 'update_row', match: '...', updates: { Salary: '...' } }). Do NOT call append, do NOT paste into nextEmptyCell, and NEVER guess column letters or (x, y) coordinates. " +
+  "(6) 'Replace all HR with People in Department' / 'replace CID113 with CID913' -> workspace_find_replace with match_entire_cell=true (and range when scoped to a column). " +
+  "(7) 'Add/append new rows' -> sheets_write_data({ mode: 'append_rows', rows: [[...]] }) or delegate_complex_task(task_type='tabular', target_cell='auto', include_headers=false, delivery_mode='insert_active'). " +
+  "On collision_warning, shape_mismatch, duplicate_detected, ambiguous_row, or column_mismatch (stopRetrying: true), STOP immediately and ask the user; only re-run with force=true once the user explicitly says yes. " +
+  "For dialogs/modals (Send, Cancel, Share, Editor), prefer DOM click_element over raw coordinates. On Google Docs/Slides, use workspace_find_replace. On Gmail, Drive, Docs, Sheets, and Calendar, use scroll_page with target='main' or 'sidebar' as needed. " +
+  "(ix) VETO & Retry circuit-breaker: whenever the user says 'stop', 'cancel', 'abort', 'never mind', 'stop Flash-Lite', or 'don't do that', call cancel_active_task immediately as top priority. When delegate_complex_task or write_code returns status='started', give at most a 2-4 word start notice (e.g. 'Updating rows...' or 'Generating...')—do NOT repeat 'say stop anytime' or mention debugger warnings. NEVER retry a failing tool more than twice; when a tool returns stopRetrying: true, stop calling tools immediately, explain clearly what failed and why, and offer the Result Card alternative. " +
   "Keep responses in English by default unless the user clearly speaks another language (do not switch languages " +
   "on background mic noise).";
 
@@ -78,6 +92,8 @@ export function buildSetupMessage({
   resumptionHandle = null,
   languageCode = "en-US",
   voiceName = "",
+  allowInterruption = true,
+  realtimeInputConfig = null,
 } = {}) {
   const generationConfig = {
     responseModalities: ["AUDIO"],
@@ -102,6 +118,12 @@ export function buildSetupMessage({
   const setup = {
     model,
     generationConfig,
+    realtimeInputConfig: {
+      ...(realtimeInputConfig || {}),
+      activityHandling: allowInterruption
+        ? "START_OF_ACTIVITY_INTERRUPTS"
+        : "NO_INTERRUPTION",
+    },
     inputAudioTranscription: {},
     outputAudioTranscription: {},
     contextWindowCompression: {

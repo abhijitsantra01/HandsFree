@@ -245,6 +245,50 @@ async function resolveEditableClickPoint(debuggee, backendDOMNodeId) {
   }
 }
 
+async function resolveVerifiedClickPoint(debuggee, backendDOMNodeId, initialPoint) {
+  try {
+    const resolved = await chrome.debugger.sendCommand(debuggee, "DOM.resolveNode", {
+      backendNodeId: backendDOMNodeId,
+    });
+    const objectId = resolved?.object?.objectId;
+    if (!objectId) return initialPoint;
+
+    const checkRes = await chrome.debugger.sendCommand(debuggee, "Runtime.callFunctionOn", {
+      objectId,
+      functionDeclaration: `function(x, y) {
+        let rect = this.getBoundingClientRect();
+        let cx = Math.round(rect.left + rect.width / 2);
+        let cy = Math.round(rect.top + rect.height / 2);
+        let hit = document.elementFromPoint(cx, cy);
+        if (hit && (this === hit || this.contains(hit) || hit.contains(this))) {
+          return { x: cx, y: cy, verified: true };
+        }
+        if (typeof this.scrollIntoView === 'function') {
+          this.scrollIntoView({ block: 'center', inline: 'center' });
+        }
+        rect = this.getBoundingClientRect();
+        cx = Math.round(rect.left + rect.width / 2);
+        cy = Math.round(rect.top + rect.height / 2);
+        hit = document.elementFromPoint(cx, cy);
+        return {
+          x: cx,
+          y: cy,
+          verified: Boolean(hit && (this === hit || this.contains(hit) || hit.contains(this))),
+        };
+      }`,
+      arguments: [{ value: initialPoint.x }, { value: initialPoint.y }],
+      returnByValue: true,
+    });
+    const val = checkRes?.result?.value;
+    if (val && Number.isFinite(val.x) && Number.isFinite(val.y)) {
+      return { x: val.x, y: val.y, verified: Boolean(val.verified) };
+    }
+  } catch {
+    // Fall back to initialPoint.
+  }
+  return initialPoint;
+}
+
 export async function actOnAxNode(tab, params, helpers) {
   const {
     ref,
@@ -278,10 +322,16 @@ export async function actOnAxNode(tab, params, helpers) {
 
       const editablePoint =
         action === "type" ? await resolveEditableClickPoint(debuggee, backendDOMNodeId) : null;
-      const center = editablePoint || (await resolveAxCenter(debuggee, backendDOMNodeId));
-      if (!center) {
+      const rawCenter = editablePoint || (await resolveAxCenter(debuggee, backendDOMNodeId));
+      if (!rawCenter) {
         return makeErr("ERR_ELEMENT_NOT_INTERACTABLE", `AX node '${ref}' has no visible box model.`);
       }
+      // Re-measure live getBoundingClientRect() and verify with elementFromPoint()
+      // so Chrome's debugger infobar resize never causes a mis-click on the wrong row.
+      const center =
+        action === "type"
+          ? rawCenter
+          : await resolveVerifiedClickPoint(debuggee, backendDOMNodeId, rawCenter);
 
       if (action === "focus") {
         await chrome.debugger.sendCommand(debuggee, "DOM.focus", {

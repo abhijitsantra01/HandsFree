@@ -205,6 +205,30 @@
       return false;
     }
 
+    if (message?.type === "SKYDIVE_RESULT_CARD") {
+      const overlay = globalThis.SkyDiveOverlay;
+      if (overlay) {
+        if (message.show === false) {
+          overlay.hideResultCard?.();
+        } else {
+          overlay.showResultCard?.(message.payload || {});
+        }
+      }
+      sendResponse({ ok: true });
+      return false;
+    }
+
+    if (message?.type === "SKYDIVE_INSERT_TEXT") {
+      const overlay = globalThis.SkyDiveOverlay;
+      const inserted = Boolean(
+        overlay?.insertTextIntoActiveElement?.(String(message.text || ""), {
+          replace: Boolean(message.replace),
+        })
+      );
+      sendResponse({ ok: inserted });
+      return false;
+    }
+
     if (message?.type === "refresh_page_state") {
       const state = emitSnapshot();
       const focusedInput = globalThis.SkyDiveActionExecutor?.getFocusedInputInfo?.() || null;

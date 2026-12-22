@@ -85,6 +85,42 @@ export function classifyCloseEvent(code, reason = "") {
   };
 }
 
+/**
+ * Pure close-policy guard used by offscreen.js ws.onclose:
+ * - Never collapses to IDLE during SLEEPING or intentional sleep close.
+ * - Always falls back to SLEEPING on inactivity/unexpected/non-auth closes
+ *   unless the user explicitly clicked Stop (manualStop).
+ */
+export function resolveWsCloseAction({
+  code,
+  reason = "",
+  currentState = SessionState.LISTENING,
+  isIntentionalSleepClose = false,
+  manualStop = false,
+  muted = false,
+} = {}) {
+  if (isIntentionalSleepClose || currentState === SessionState.SLEEPING) {
+    return { action: "ignore", info: null, sleepReason: null };
+  }
+  const info = classifyCloseEvent(code, reason);
+  if (manualStop) {
+    return { action: "idle", info, sleepReason: null };
+  }
+  if (info.kind === "inactivity_timeout") {
+    return { action: "sleep", info, sleepReason: muted ? "muted_standby" : "gemini_1008_inactivity" };
+  }
+  if (info.kind === "normal") {
+    return { action: "sleep", info, sleepReason: muted ? "muted_standby" : "unexpected_ws_close" };
+  }
+  if (info.shouldReconnect) {
+    return { action: "reconnect", info, sleepReason: null };
+  }
+  if (info.kind === "auth_error") {
+    return { action: "error", info, sleepReason: null };
+  }
+  return { action: "sleep", info, sleepReason: muted ? "muted_standby" : "unexpected_ws_close" };
+}
+
 export class SessionManager {
   constructor({
     timeFn = null,
@@ -225,5 +261,97 @@ export class SessionManager {
     }
     this.transitionTo(info.nextState, info.kind, info.nextState === SessionState.ERROR ? info.message : null);
     return info;
+  }
+}
+
+export const TURN_AUDIO_HOLD_MS = 180;
+export const TURN_AUDIO_MIN_RMS = 0.012;
+
+/**
+ * Pure turn-start hold buffer & micro-blip noise gate (quiet mode):
+ * - Holds initial model audio chunks up to ~180 ms before playback begins.
+ * - If a toolCall arrives while holding, discards all held filler audio silently.
+ * - If turnComplete arrives with < 180 ms held OR peak RMS < 0.012, discards tiny blips/pops.
+ * - Once held audio reaches >= 180 ms (and isn't suppressed), releases all chunks in order
+ *   and streams the rest of the turn live with zero extra latency.
+ */
+export class TurnAudioHoldGate {
+  constructor({ holdMs = TURN_AUDIO_HOLD_MS, minRms = TURN_AUDIO_MIN_RMS } = {}) {
+    this.holdMs = holdMs;
+    this.minRms = minRms;
+    this.reset();
+  }
+
+  reset() {
+    this.holding = true;
+    this.released = false;
+    this.droppedForTool = false;
+    this.heldChunks = [];
+    this.heldDurationMs = 0;
+    this.peakRms = 0;
+  }
+
+  pushChunk({ payload, durationMs = 0, rms = 0 } = {}) {
+    if (this.droppedForTool) {
+      return { action: "drop", reason: "tool_call", chunks: [] };
+    }
+    if (this.released) {
+      return { action: "play", chunks: [{ payload, durationMs, rms }] };
+    }
+    this.heldChunks.push({ payload, durationMs, rms });
+    this.heldDurationMs += Math.max(0, Number(durationMs) || 0);
+    if (rms > this.peakRms) this.peakRms = rms;
+
+    if (this.heldDurationMs >= this.holdMs) {
+      this.holding = false;
+      this.released = true;
+      const chunks = this.heldChunks;
+      this.heldChunks = [];
+      return { action: "release", chunks };
+    }
+    return { action: "hold", chunks: [] };
+  }
+
+  onToolCall() {
+    const droppedCount = this.heldChunks.length;
+    this.heldChunks = [];
+    this.heldDurationMs = 0;
+    this.peakRms = 0;
+    this.holding = false;
+    this.released = false;
+    this.droppedForTool = true;
+    return { droppedCount };
+  }
+
+  /**
+   * Called after toolResponse is evaluated when shouldSuppressTurnAudio is false
+   * (e.g. confirmation_required, errors, warnings, or read/Q&A tools) so Gemini's
+   * spoken prompt plays immediately instead of being dropped as pre-tool filler.
+   */
+  releaseForPostToolSpeech() {
+    this.holding = false;
+    this.released = true;
+    this.droppedForTool = false;
+    this.heldChunks = [];
+    this.heldDurationMs = 0;
+    this.peakRms = 0;
+  }
+
+  onTurnComplete() {
+    if (this.released || this.droppedForTool || this.heldChunks.length === 0) {
+      const result = { action: "noop", chunks: [] };
+      this.reset();
+      return result;
+    }
+    const isTinyBlip = this.heldDurationMs < this.holdMs || this.peakRms < this.minRms;
+    if (isTinyBlip) {
+      const droppedDurationMs = this.heldDurationMs;
+      const droppedPeakRms = this.peakRms;
+      this.reset();
+      return { action: "drop_blip", droppedDurationMs, droppedPeakRms, chunks: [] };
+    }
+    const chunks = this.heldChunks;
+    this.reset();
+    return { action: "release", chunks };
   }
 }

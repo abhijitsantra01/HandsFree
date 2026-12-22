@@ -193,6 +193,143 @@
     .sd-hidden {
       display: none !important;
     }
+
+    .sd-stop-btn {
+      pointer-events: auto;
+      margin-left: 4px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1px solid rgba(255, 107, 107, 0.55);
+      background: rgba(231, 76, 60, 0.25);
+      color: #fecaca;
+      font-size: 11px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .sd-stop-btn:hover {
+      background: rgba(231, 76, 60, 0.45);
+      color: #fff;
+    }
+
+    .sd-result-card {
+      position: fixed;
+      top: 56px;
+      right: 18px;
+      width: min(420px, calc(100vw - 36px));
+      max-height: min(68vh, 520px);
+      display: flex;
+      flex-direction: column;
+      border-radius: 12px;
+      background: rgba(15, 17, 23, 0.96);
+      border: 1px solid rgba(124, 92, 255, 0.45);
+      box-shadow: 0 18px 48px rgba(0, 0, 0, 0.52);
+      color: #eef2f9;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-size: 12.5px;
+      pointer-events: auto;
+      overflow: hidden;
+    }
+
+    .sd-rc-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 10px 12px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+      background: rgba(23, 27, 36, 0.9);
+    }
+
+    .sd-rc-title-wrap {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .sd-rc-title {
+      font-weight: 600;
+      font-size: 12.5px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .sd-rc-badge {
+      font-size: 10px;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: rgba(124, 92, 255, 0.22);
+      color: #c4b5fd;
+      border: 1px solid rgba(124, 92, 255, 0.45);
+      flex-shrink: 0;
+    }
+
+    .sd-rc-close {
+      background: none;
+      border: none;
+      color: #93a0b8;
+      font-size: 16px;
+      line-height: 1;
+      cursor: pointer;
+      padding: 2px 6px;
+      border-radius: 6px;
+    }
+
+    .sd-rc-close:hover {
+      background: rgba(255, 255, 255, 0.08);
+      color: #fff;
+    }
+
+    .sd-rc-body {
+      margin: 0;
+      padding: 12px;
+      overflow: auto;
+      flex: 1;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      line-height: 1.5;
+      white-space: pre;
+      tab-size: 2;
+      color: #e2e8f0;
+      background: rgba(10, 12, 18, 0.92);
+    }
+
+    .sd-rc-footer {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 8px;
+      padding: 9px 12px;
+      border-top: 1px solid rgba(255, 255, 255, 0.08);
+      background: rgba(23, 27, 36, 0.9);
+    }
+
+    .sd-rc-btn {
+      padding: 6px 12px;
+      border-radius: 7px;
+      border: 1px solid #334155;
+      background: #1e2433;
+      color: #e2e8f0;
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .sd-rc-btn:hover {
+      background: #283044;
+    }
+
+    .sd-rc-btn.primary {
+      background: #7c5cff;
+      border-color: #7c5cff;
+      color: #fff;
+    }
+
+    .sd-rc-btn.primary:hover {
+      background: #8f72ff;
+    }
   `;
 
   const staleHost = document.getElementById(HOST_ID);
@@ -329,8 +466,18 @@
       lbl.className = "sd-label";
       lbl.textContent = "SkyDiveLite";
 
+      const stopBtn = document.createElement("button");
+      stopBtn.className = "sd-stop-btn sd-hidden";
+      stopBtn.type = "button";
+      stopBtn.textContent = "✕ Stop";
+      stopBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        chrome.runtime.sendMessage({ type: "CANCEL_ACTIVE_TASK", reason: "overlay_stop_button" }).catch(() => {});
+      });
+
       pEl.appendChild(orbWrap);
       pEl.appendChild(lbl);
+      pEl.appendChild(stopBtn);
 
       root.replaceChildren(styleEl, fEl, pEl);
     }
@@ -369,13 +516,18 @@
       return;
     }
     isActive = true;
-    if (labelEl && label) {
-      labelEl.textContent = String(label);
+    const text = String(label || "SkyDiveLite");
+    if (labelEl) {
+      labelEl.textContent = text;
+    }
+    const stopBtn = root?.querySelector(".sd-stop-btn");
+    if (stopBtn) {
+      stopBtn.classList.toggle("sd-hidden", !/solving|writing/i.test(text));
     }
     clearSafetyTimer();
     safetyTimer = setTimeout(() => {
       hide();
-    }, SAFETY_TIMEOUT_MS);
+    }, /solving|writing/i.test(text) ? 50_000 : SAFETY_TIMEOUT_MS);
     render();
   }
 
@@ -390,10 +542,212 @@
     render();
   }
 
+  let resultCardEl = null;
+
+  function hideResultCard() {
+    if (resultCardEl) {
+      resultCardEl.remove();
+      resultCardEl = null;
+    }
+  }
+
+  function insertTextIntoActiveElement(text, { replace = false } = {}) {
+    const active = document.activeElement;
+    if (!active || active === document.body || active === document.documentElement) {
+      return false;
+    }
+    const tag = (active.tagName || "").toLowerCase();
+    if (tag === "textarea" || (tag === "input" && /^(text|search|url|email|tel|)$/i.test(active.type || ""))) {
+      if (active.disabled || active.readOnly) return false;
+      const proto = tag === "textarea" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+      let next;
+      if (replace) {
+        next = text;
+      } else {
+        const start = typeof active.selectionStart === "number" ? active.selectionStart : active.value.length;
+        const end = typeof active.selectionEnd === "number" ? active.selectionEnd : active.value.length;
+        next = active.value.slice(0, start) + text + active.value.slice(end);
+      }
+      if (setter) {
+        setter.call(active, next);
+      } else {
+        active.value = next;
+      }
+      active.dispatchEvent(new Event("input", { bubbles: true }));
+      active.dispatchEvent(new Event("change", { bubbles: true }));
+      return true;
+    }
+    if (active.isContentEditable) {
+      try {
+        if (replace) {
+          document.execCommand("selectAll", false, null);
+        }
+        const ok = document.execCommand("insertText", false, text);
+        if (ok) return true;
+      } catch {
+        // Fallback to selection range insertion below.
+      }
+      const sel = window.getSelection();
+      if (sel && sel.rangeCount > 0) {
+        const range = sel.getRangeAt(0);
+        if (replace) {
+          active.textContent = text;
+        } else {
+          range.deleteContents();
+          range.insertNode(document.createTextNode(text));
+          range.collapse(false);
+        }
+        active.dispatchEvent(new Event("input", { bubbles: true }));
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function showResultCard({
+    title = "Result",
+    modelUsed = "3.5 Flash-Lite",
+    output = "",
+    language = "",
+    filename = "",
+    targetCell = "",
+  } = {}) {
+    if (!ensureHost()) return;
+    hideResultCard();
+
+    const textOutput = String(output || "");
+    const langLower = String(language || "").toLowerCase();
+    const resolvedFilename = String(filename || "").trim() || (langLower === "html" ? "output.html" : "output.txt");
+    const isHtml = langLower === "html" || langLower === "htm" || /\.html?$/i.test(resolvedFilename);
+
+    const card = document.createElement("div");
+    card.className = "sd-result-card";
+
+    const header = document.createElement("div");
+    header.className = "sd-rc-header";
+
+    const titleWrap = document.createElement("div");
+    titleWrap.className = "sd-rc-title-wrap";
+
+    const titleEl = document.createElement("span");
+    titleEl.className = "sd-rc-title";
+    titleEl.textContent = String(title || "Result");
+
+    const badgeEl = document.createElement("span");
+    badgeEl.className = "sd-rc-badge";
+    badgeEl.textContent = language ? `${modelUsed} • ${language}` : String(modelUsed);
+
+    titleWrap.append(titleEl, badgeEl);
+
+    const closeBtn = document.createElement("button");
+    closeBtn.className = "sd-rc-close";
+    closeBtn.type = "button";
+    closeBtn.textContent = "×";
+    closeBtn.setAttribute("aria-label", "Close result card");
+    closeBtn.addEventListener("click", hideResultCard);
+
+    header.append(titleWrap, closeBtn);
+
+    const pre = document.createElement("pre");
+    pre.className = "sd-rc-body";
+    const code = document.createElement("code");
+    code.textContent = textOutput;
+    pre.appendChild(code);
+
+    const footer = document.createElement("div");
+    footer.className = "sd-rc-footer";
+
+    if (isHtml) {
+      const previewBtn = document.createElement("button");
+      previewBtn.className = "sd-rc-btn";
+      previewBtn.type = "button";
+      previewBtn.textContent = "Preview";
+      previewBtn.addEventListener("click", () => {
+        const blob = new Blob([textOutput], { type: "text/html;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        window.open(url, "_blank", "noopener,noreferrer");
+        setTimeout(() => URL.revokeObjectURL(url), 60000);
+      });
+      footer.appendChild(previewBtn);
+    }
+
+    const downloadBtn = document.createElement("button");
+    downloadBtn.className = "sd-rc-btn";
+    downloadBtn.type = "button";
+    downloadBtn.textContent = "Download";
+    downloadBtn.addEventListener("click", () => {
+      const blob = new Blob([textOutput], { type: isHtml ? "text/html;charset=utf-8" : "text/plain;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = resolvedFilename;
+      a.style.display = "none";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+    });
+
+    const insertBtn = document.createElement("button");
+    insertBtn.className = "sd-rc-btn";
+    insertBtn.type = "button";
+    insertBtn.textContent = "Insert";
+    insertBtn.addEventListener("click", async () => {
+      insertBtn.disabled = true;
+      insertBtn.textContent = "Inserting...";
+      try {
+        const res = await chrome.runtime.sendMessage({
+          type: "INSERT_LAST_WORKER_RESULT",
+          targetCell: targetCell || "",
+        });
+        if (res?.ok) {
+          insertBtn.textContent = res.cell ? `Inserted at ${res.cell}` : "Inserted!";
+        } else {
+          const fallbackOk = insertTextIntoActiveElement(textOutput);
+          insertBtn.textContent = fallbackOk
+            ? "Inserted!"
+            : `Failed: ${(res?.error || "No editor focused").slice(0, 24)}`;
+        }
+      } catch {
+        const fallbackOk = insertTextIntoActiveElement(textOutput);
+        insertBtn.textContent = fallbackOk ? "Inserted!" : "No input focused";
+      }
+      setTimeout(() => {
+        insertBtn.disabled = false;
+        insertBtn.textContent = "Insert";
+      }, 2200);
+    });
+
+    const copyBtn = document.createElement("button");
+    copyBtn.className = "sd-rc-btn primary";
+    copyBtn.type = "button";
+    copyBtn.textContent = "Copy";
+    copyBtn.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(textOutput);
+        copyBtn.textContent = "Copied!";
+      } catch {
+        copyBtn.textContent = "Copy failed";
+      }
+      setTimeout(() => {
+        copyBtn.textContent = "Copy";
+      }, 1500);
+    });
+
+    footer.append(downloadBtn, insertBtn, copyBtn);
+    card.append(header, pre, footer);
+    root.appendChild(card);
+    resultCardEl = card;
+  }
+
   globalThis.SkyDiveOverlay = Object.freeze({
     show,
     hide,
     setSuspended,
+    showResultCard,
+    hideResultCard,
+    insertTextIntoActiveElement,
   });
 
   globalThis.SkyDiveLottieOrb = Object.freeze({

@@ -26,6 +26,43 @@ import { PageTools } from "./core/tools/page_tools.js";
 import { ToolRegistry } from "./voice/tool_registry.js";
 import { getConfig, saveConfig } from "./core/config.js";
 import { formatContextUpdateText } from "./voice/live_protocol.js";
+import { runComplexTask, runRawCodeTask, stripHeaderIfRequested } from "./core/complex_worker.js";
+import {
+  PREFLIGHT_ERROR_TYPES,
+  RetryGuard,
+  buildRetrySignature,
+  isRetryRecoveryBypass,
+} from "./core/retry_guard.js";
+import {
+  buildMouseWheelEvent,
+  searchCodeLines,
+  sliceCodeWindow,
+  spliceCodeLines,
+} from "./core/editor_tools.js";
+import {
+  DEBUGGER_DETACH_STANDARD_MS,
+  DEBUGGER_DETACH_WORKSPACE_MS,
+  buildColumnFillTsv,
+  buildRowCellUpdates,
+  buildRowsAppendTsv,
+  convertTableToTsv,
+  detectColumnCollision,
+  detectDuplicateAppend,
+  extractSpreadsheetInfo,
+  findRowMatches,
+  getDebuggerDetachGraceMs,
+  headersMatch,
+  inferNextSequenceHint,
+  isWorkspaceUrl,
+  parseCellRefToRowCol,
+  parseSheetsFindCounter,
+  parseTsvGrid,
+  resolveColumnStrict,
+  sanitizeSingleCellValue,
+  validateCellRef,
+  validateRangeRef,
+  valuesMatchReadback,
+} from "./core/workspace_tools.js";
 import {
   actOnAxNode,
   captureViewport,
@@ -104,7 +141,6 @@ function parseKeyCombo(keyCombo) {
   return { baseKey, modifiers };
 }
 
-const DEBUGGER_DETACH_GRACE_MS = 400;
 const debuggerPool = new Map();
 const activeOverlayTasks = new Map();
 let aiThinkingState = { active: false, label: "SkyDiveLite • Thinking...", tabId: null };
@@ -143,8 +179,11 @@ function ensureDebuggerListener() {
 
 ensureDebuggerListener();
 
-async function detachAllDebuggers() {
+async function detachAllDebuggers({ exceptTabId = null } = {}) {
   for (const [tabId, entry] of debuggerPool.entries()) {
+    if (exceptTabId !== null && tabId === exceptTabId) {
+      continue;
+    }
     if (entry?.detachTimer) {
       clearTimeout(entry.detachTimer);
     }
@@ -158,10 +197,10 @@ async function detachAllDebuggers() {
 }
 
 /**
- * Attach chrome.debugger for CDP-only operations, detaching after a short
- * idle grace period (~400ms) so rapid back-to-back CDP calls don't re-attach.
+ * Attach chrome.debugger for CDP-only operations or explicit DOM-first fallbacks.
+ * Auto-detaches after 1500 ms on standard webpages and 4000 ms on Google Workspace tabs.
  */
-async function withDebugger(tabId, fn, { bringToFront = false } = {}) {
+async function withDebugger(tabId, fn, { bringToFront = false, tabUrl = null } = {}) {
   const cfg = await getConfig();
   if (!cfg.enableCdp || !chrome.debugger) {
     throw new Error(
@@ -169,6 +208,16 @@ async function withDebugger(tabId, fn, { bringToFront = false } = {}) {
     );
   }
   ensureDebuggerListener();
+  let resolvedUrl = tabUrl;
+  if (!resolvedUrl) {
+    try {
+      const t = await chrome.tabs.get(tabId);
+      resolvedUrl = t?.url || t?.pendingUrl || "";
+    } catch {
+      resolvedUrl = "";
+    }
+  }
+  const detachGraceMs = getDebuggerDetachGraceMs(resolvedUrl);
   let entry = debuggerPool.get(tabId);
   if (!entry) {
     entry = { attached: false, activeCount: 0, detachTimer: null };
@@ -180,15 +229,21 @@ async function withDebugger(tabId, fn, { bringToFront = false } = {}) {
   }
 
   const debuggee = { tabId };
+  let freshlyAttached = false;
   if (!entry.attached) {
     await chrome.debugger.attach(debuggee, "1.3");
     entry.attached = true;
+    freshlyAttached = true;
   }
   entry.activeCount += 1;
 
   try {
     if (bringToFront) {
       await chrome.debugger.sendCommand(debuggee, "Page.bringToFront");
+    }
+    if (freshlyAttached) {
+      // Wait briefly for Chrome's "started debugging this browser" infobar to settle viewport size.
+      await new Promise((r) => setTimeout(r, 120));
     }
     return await fn(debuggee);
   } finally {
@@ -205,9 +260,72 @@ async function withDebugger(tabId, fn, { bringToFront = false } = {}) {
         } catch {
           // Tab may have closed or navigated; ignore detach error.
         }
-      }, DEBUGGER_DETACH_GRACE_MS);
+      }, detachGraceMs);
     }
   }
+}
+
+async function dispatchDomKeyInMainWorld(keyCombo) {
+  const parts = String(keyCombo || "").split("+").map((p) => p.trim()).filter(Boolean);
+  const baseKey = parts[parts.length - 1] || "";
+  if (!baseKey) return { ok: false, needsCdp: true };
+
+  let ctrlKey = false;
+  let altKey = false;
+  let shiftKey = false;
+  let metaKey = false;
+  for (let i = 0; i < parts.length - 1; i += 1) {
+    const mod = parts[i].toLowerCase();
+    if (mod === "control" || mod === "ctrl") ctrlKey = true;
+    else if (mod === "alt") altKey = true;
+    else if (mod === "shift") shiftKey = true;
+    else if (mod === "meta" || mod === "cmd" || mod === "command") metaKey = true;
+  }
+
+  const keyCodeMap = {
+    Enter: 13, Escape: 27, Space: 32, Tab: 9, Backspace: 8, Delete: 46,
+    Home: 36, End: 35, PageUp: 33, PageDown: 34,
+    ArrowDown: 40, ArrowUp: 38, ArrowLeft: 37, ArrowRight: 39,
+    "/": 191,
+  };
+  const key = baseKey === "Space" ? " " : baseKey;
+  const keyCode = keyCodeMap[baseKey] || (baseKey.length === 1 ? baseKey.toUpperCase().charCodeAt(0) : 0);
+  const code =
+    baseKey === "Space" ? "Space"
+      : baseKey === "/" ? "Slash"
+        : baseKey.length === 1 && /[a-z]/i.test(baseKey) ? `Key${baseKey.toUpperCase()}`
+          : baseKey;
+
+  const target =
+    document.activeElement && document.activeElement !== document.body
+      ? document.activeElement
+      : document.querySelector("#movie_player, video") || document.body || document.documentElement;
+  if (!target) return { ok: false, needsCdp: true };
+
+  const wasFullscreen = Boolean(document.fullscreenElement);
+  const wasMini = Boolean(document.querySelector(".ytp-miniplayer-active"));
+  const init = { key, code, keyCode, which: keyCode, bubbles: true, cancelable: true, ctrlKey, altKey, shiftKey, metaKey };
+
+  target.dispatchEvent(new KeyboardEvent("keydown", init));
+  if (key.length === 1 && !ctrlKey && !altKey && !metaKey) {
+    target.dispatchEvent(new KeyboardEvent("keypress", init));
+  }
+  target.dispatchEvent(new KeyboardEvent("keyup", init));
+
+  // Verify fullscreen/miniplayer shortcuts actually took effect; otherwise request CDP fallback.
+  const lower = baseKey.toLowerCase();
+  if (!ctrlKey && !altKey && !metaKey && (lower === "f" || lower === "i")) {
+    await new Promise((r) => setTimeout(r, 80));
+    const isFullscreen = Boolean(document.fullscreenElement);
+    const isMini = Boolean(document.querySelector(".ytp-miniplayer-active"));
+    if (lower === "f" && isFullscreen === wasFullscreen) {
+      return { ok: false, needsCdp: true };
+    }
+    if (lower === "i" && isMini === wasMini && document.querySelector("#movie_player")) {
+      return { ok: false, needsCdp: true };
+    }
+  }
+  return { ok: true, method: "dom_keyboard_event" };
 }
 
 async function focusTabForActivation(tab) {
@@ -440,6 +558,38 @@ export async function forwardPageAction(tabId, action, params = {}) {
         response.data = { ...(response.data || {}), cdp_enter_dispatched: true };
       } catch (cdpErr) {
         console.warn(`${LOG_PREFIX} CDP Enter fallback failed:`, cdpErr);
+      }
+    }
+    // Step B: Native CDP mouseWheel fallback when DOM scrolling did not move
+    // (e.g. canvas-rendered Google Docs, Sheets, Slides).
+    if (action === "scroll_page" && response?.success && response?.data?.moved === false) {
+      const cfg = await getConfig();
+      if (cfg.enableCdp && chrome.debugger) {
+        try {
+          await withDebugger(tabId, async (debuggee) => {
+            const vpRes = await cdpEvaluate(
+              debuggee,
+              `({ w: window.innerWidth || 1280, h: window.innerHeight || 720 })`
+            );
+            const vp = vpRes?.result?.value || { w: 1280, h: 720 };
+            const target = String(params?.target || "auto").toLowerCase();
+            const x =
+              target === "sidebar"
+                ? Math.round(vp.w * 0.14)
+                : Math.round(vp.w * 0.5);
+            const y = Math.round(vp.h * 0.5);
+            const wheelEvent = buildMouseWheelEvent({
+              x,
+              y,
+              direction: params?.direction || "down",
+              amount: params?.amount || 600,
+            });
+            await chrome.debugger.sendCommand(debuggee, "Input.dispatchMouseEvent", wheelEvent);
+          });
+          response.data = { ...(response.data || {}), moved: true, method: "cdp_mouse_wheel" };
+        } catch (wheelErr) {
+          console.warn(`${LOG_PREFIX} CDP mouseWheel fallback failed:`, wheelErr);
+        }
       }
     }
     return response || makeActionResult(false, "ERR_TIMEOUT", "Empty content script response.");
@@ -1092,21 +1242,56 @@ export async function executeBrowserAction(action, params = {}) {
       } catch {
         return makeActionResult(false, "ERR_TAB_NOT_FOUND", `Tab ${tabId} not found.`);
       }
-      if (isRestrictedUrl(tab.url || tab.pendingUrl || "")) {
+      const tabUrl = tab.url || tab.pendingUrl || "";
+      if (isRestrictedUrl(tabUrl)) {
         return makeActionResult(false, "ERR_RESTRICTED_PAGE", "Cannot dispatch key on restricted URL.");
       }
       await beginTabOverlay(tabId, formatOverlayLabel(action, params));
       try {
         await focusTabForActivation(tab);
-        const activeCell = await withDebugger(
-          tabId,
-          async (debuggee) => {
-            await cdpDispatchKey(debuggee, key);
-            await new Promise((resolve) => setTimeout(resolve, 60));
-            return readActiveCellIndicator(debuggee, { cdpEvaluate });
-          },
-          { bringToFront: true }
-        );
+        let activeCell = null;
+        let method = "cdp";
+
+        // DOM-first on standard webpages (zero debugger attach unless fallback is required).
+        if (!isWorkspaceUrl(tabUrl)) {
+          let domKeyOk = false;
+          try {
+            const domRes = await chrome.scripting.executeScript({
+              target: { tabId },
+              world: "MAIN",
+              func: dispatchDomKeyInMainWorld,
+              args: [key],
+            });
+            if (domRes?.[0]?.result?.ok) {
+              domKeyOk = true;
+              method = domRes[0].result.method || "dom_keyboard_event";
+            }
+          } catch {
+            domKeyOk = false;
+          }
+          if (!domKeyOk) {
+            activeCell = await withDebugger(
+              tabId,
+              async (debuggee) => {
+                await cdpDispatchKey(debuggee, key);
+                await new Promise((resolve) => setTimeout(resolve, 60));
+                return readActiveCellIndicator(debuggee, { cdpEvaluate });
+              },
+              { bringToFront: true, tabUrl }
+            );
+            method = "cdp_fallback";
+          }
+        } else {
+          activeCell = await withDebugger(
+            tabId,
+            async (debuggee) => {
+              await cdpDispatchKey(debuggee, key);
+              await new Promise((resolve) => setTimeout(resolve, 60));
+              return readActiveCellIndicator(debuggee, { cdpEvaluate });
+            },
+            { bringToFront: true, tabUrl }
+          );
+        }
 
         // Wait briefly for key-triggered modals (e.g. '/' search) and flush fresh DOM
         await new Promise((resolve) => setTimeout(resolve, 100));
@@ -1123,6 +1308,7 @@ export async function executeBrowserAction(action, params = {}) {
         return makeActionResult(true, null, null, {
           tab_id: tabId,
           key,
+          method,
           focused_input: focusedInput,
           ...(activeCell ? { active_cell: activeCell } : {}),
         });
@@ -1140,7 +1326,8 @@ export async function executeBrowserAction(action, params = {}) {
       } catch {
         return makeActionResult(false, "ERR_TAB_NOT_FOUND", `Tab ${tabId} not found.`);
       }
-      if (isRestrictedUrl(tab.url || tab.pendingUrl || "")) {
+      const tabUrl = tab.url || tab.pendingUrl || "";
+      if (isRestrictedUrl(tabUrl)) {
         return makeActionResult(false, "ERR_RESTRICTED_PAGE", "Cannot control media on restricted URL.");
       }
 
@@ -1151,6 +1338,24 @@ export async function executeBrowserAction(action, params = {}) {
         }
 
         if (mediaAction === "fullscreen") {
+          // DOM-first fullscreen attempt (zero debugger attach when allowed).
+          let domFsResult = null;
+          try {
+            const domExec = await chrome.scripting.executeScript({
+              target: { tabId },
+              world: "MAIN",
+              func: executeMediaControlInMainWorld,
+              args: [mediaAction, params.value ?? ""],
+            });
+            domFsResult = domExec?.[0]?.result || null;
+          } catch {
+            domFsResult = null;
+          }
+          if (domFsResult?.ok) {
+            return makeActionResult(true, null, null, { action: mediaAction, ...domFsResult });
+          }
+
+          // Fallback to trusted CDP input only if DOM fullscreen failed.
           const fsResult = await withDebugger(
             tabId,
             async (debuggee) => {
@@ -1215,7 +1420,7 @@ export async function executeBrowserAction(action, params = {}) {
                 error: step1?.error || "Fullscreen verification failed (document.fullscreenElement is null).",
               };
             },
-            { bringToFront: true }
+            { bringToFront: true, tabUrl }
           );
           if (!fsResult?.ok) {
             return makeActionResult(
@@ -1426,8 +1631,11 @@ async function updateVoiceBadge() {
   if (voiceState.state === "error") {
     text = "ERR";
     color = "#e74c3c";
-  } else if (voiceState.muted && voiceState.state === "listening") {
-    text = "MUTE";
+  } else if (
+    voiceState.muted &&
+    (voiceState.state === "listening" || voiceState.state === "sleeping")
+  ) {
+    text = "MUT";
     color = "#f39c12";
   } else if (voiceState.state === "listening") {
     text = "ON";
@@ -1505,12 +1713,16 @@ async function stopVoiceListening({ sleep = false } = {}) {
   await updateVoiceBadge();
   await syncObservedTab();
   await hideOverlayEverywhere();
+  await detachAllDebuggers();
   return { ok: true, state: voiceState.state };
 }
 
 async function toggleVoiceMute() {
   const nextMuted = !voiceState.muted;
   voiceState = { ...voiceState, muted: nextMuted };
+  if (nextMuted) {
+    detachAllDebuggers().catch(() => {});
+  }
   if (await hasOffscreenDocument()) {
     await chrome.runtime
       .sendMessage({ target: "offscreen", type: "OFFSCREEN_SET_MUTE", muted: nextMuted })
@@ -1519,6 +1731,2165 @@ async function toggleVoiceMute() {
   await updateVoiceBadge();
   return { ok: true, muted: nextMuted };
 }
+
+let lastWorkerResult = null;
+let activeJob = null;
+let executionEpoch = 0;
+let jobSeq = 0;
+const retryGuard = new RetryGuard();
+
+function notifyJobComplete(text) {
+  if (!text) return;
+  chrome.runtime
+    .sendMessage({ target: "offscreen", type: "OFFSCREEN_JOB_COMPLETE", text: String(text) })
+    .catch(() => {});
+}
+
+async function cancelActiveTask(reason = "user_cancelled") {
+  executionEpoch += 1;
+  const stoppedLabel = activeJob?.label || null;
+  if (activeJob) {
+    activeJob.cancelled = true;
+    try {
+      activeJob.abortController.abort();
+    } catch {
+      // Ignore abort errors.
+    }
+    activeJob = null;
+  }
+  retryGuard.reset();
+  await hideOverlayEverywhere();
+  return {
+    success: true,
+    ok: true,
+    cancelled: true,
+    stopped_job: stoppedLabel,
+    reason,
+  };
+}
+
+async function handleComplexTask(args = {}) {
+  if (activeJob) {
+    return {
+      success: false,
+      ok: false,
+      stopRetrying: true,
+      error_code: "ERR_PERMISSION_DENIED",
+      error_message: "A Flash-Lite task is already running. Wait for it or call cancel_active_task first.",
+    };
+  }
+
+  const cfg = await getConfig();
+  const task = String(args.task || "").trim();
+  const taskType = String(args.task_type || "analysis");
+  const includePageContext = args.include_page_context !== false;
+  const deliveryMode = String(args.delivery_mode || "overlay_card");
+  let targetCell = String(args.target_cell || "").trim();
+  const includeHeaders = args.include_headers !== false;
+  const thinkingLevel = args.thinking_level || cfg.workerThinkingLevel || "MEDIUM";
+  const primaryModel = cfg.workerPrimaryModel || "gemini-3.5-flash-lite";
+  const fallbackModel = cfg.workerFallbackModel || "gemini-3.1-flash-lite";
+  const shortModel = primaryModel.replace(/^models\//, "");
+
+  let pageContext = "";
+  let activeTabId = await resolveActiveNormalTabId();
+  let activeTabUrl = "";
+  if (typeof activeTabId === "number") {
+    try {
+      const t = await chrome.tabs.get(activeTabId);
+      activeTabUrl = String(t?.url || "");
+    } catch {
+      activeTabUrl = "";
+    }
+    await dismissResultCard(activeTabId);
+  }
+
+  // Auto-ground tabular tasks on Google Sheets so headers, ID sequence (e.g. CID125),
+  // and nextEmptyCell match the live spreadsheet automatically.
+  let effectiveIncludeHeaders = includeHeaders;
+  if (
+    String(taskType).toLowerCase() === "tabular" &&
+    typeof activeTabId === "number" &&
+    activeTabUrl.includes("docs.google.com/spreadsheets") &&
+    (!targetCell || targetCell.toLowerCase() === "auto")
+  ) {
+    const sheetRead = await readSheetTable(activeTabId, activeTabUrl);
+    if (sheetRead.ok) {
+      const hint = inferNextSequenceHint(sheetRead.grid);
+      targetCell = hint.nextEmptyCell;
+      if (sheetRead.grid.totalRows >= 1) {
+        effectiveIncludeHeaders = false;
+      }
+      pageContext = [
+        `Google Sheet headers (${hint.headers.length} columns): ${hint.headers.join(" | ")}`,
+        `Total populated rows: ${sheetRead.grid.totalRows}. Next empty cell: ${hint.nextEmptyCell}.`,
+        hint.idHint ? `Continue ID sequence starting at: ${hint.idHint}` : "",
+        hint.lastRowsPreview.length
+          ? `Last rows:\n${hint.lastRowsPreview.map((r) => r.join("\t")).join("\n")}`
+          : "",
+      ]
+        .filter(Boolean)
+        .join("\n");
+    }
+  } else if (includePageContext && typeof activeTabId === "number") {
+    if (!graphManager.graph.pages[activeTabId]) {
+      try {
+        await executeBrowserAction("refresh_page_state", { tab_id: activeTabId });
+      } catch {
+        // Ignore restricted/closed tab.
+      }
+    }
+    const summary = graphManager.getPageSummary(activeTabId);
+    if (summary) {
+      pageContext = `URL: ${summary.url}\nTitle: ${summary.title}\nHeadings: ${(summary.headings || []).join(" | ")}\nExcerpt: ${summary.text_excerpt || ""}`;
+    }
+  }
+
+  jobSeq += 1;
+  const jobId = `job_${jobSeq}`;
+  const epoch = executionEpoch;
+  const abortController = new AbortController();
+  const job = {
+    id: jobId,
+    kind: "complex_task",
+    label: task.length > 48 ? `${task.slice(0, 45)}...` : task,
+    model: shortModel,
+    startedAt: Date.now(),
+    abortController,
+    cancelled: false,
+  };
+  activeJob = job;
+
+  await syncToolOverlay(true, `Solving with ${shortModel}...`);
+
+  // Run worker asynchronously so voice model remains immediately free to talk or cancel.
+  (async () => {
+    try {
+      const res = await runComplexTask({
+        apiKey: cfg.geminiApiKey,
+        task,
+        taskType,
+        pageContext,
+        primaryModel,
+        fallbackModel,
+        thinkingLevel,
+        includeHeaders: effectiveIncludeHeaders,
+        signal: abortController.signal,
+      });
+
+      if (epoch !== executionEpoch || job.cancelled || res.aborted) {
+        return;
+      }
+
+      // Always clear the "Solving with..." pill immediately upon finish/failure.
+      activeJob = null;
+      await hideOverlayEverywhere();
+
+      if (!res.success) {
+        const failMsg = res.error_message || "Flash-Lite task failed.";
+        notifyJobComplete(`Task failed: ${failMsg}`);
+        return;
+      }
+
+      let finalOutput = res.output;
+      if (String(taskType).toLowerCase() === "tabular") {
+        const converted = convertTableToTsv(res.output, "auto");
+        finalOutput = stripHeaderIfRequested(converted.tsv, effectiveIncludeHeaders);
+      }
+
+      lastWorkerResult = {
+        title: job.label,
+        summary: res.summary,
+        output: finalOutput,
+        outputType: res.outputType,
+        language: res.language,
+        targetCell: targetCell || "",
+        modelUsed: res.modelUsed,
+        createdAt: Date.now(),
+      };
+
+      const curTabId = typeof activeTabId === "number" ? activeTabId : await resolveActiveNormalTabId();
+      let deliveryStatus = "summary_only";
+      let notice = res.summary;
+
+      // Direct-pipe typed ops (fill_column / append_rows) or legacy target_cell straight into Google Sheets.
+      if (typeof curTabId === "number" && (res.op === "fill_column" || res.op === "append_rows" || targetCell)) {
+        let sheetRes;
+        if (res.op === "fill_column") {
+          sheetRes = await handleSheetsWriteData({
+            mode: "fill_column",
+            column: res.column,
+            start_row: res.start_row,
+            values: res.values,
+          });
+        } else if (res.op === "append_rows") {
+          sheetRes = await handleSheetsWriteData({
+            mode: "append_rows",
+            rows: res.rows,
+          });
+        } else {
+          sheetRes = await handleSheetsWriteData({
+            cell: targetCell,
+            data: finalOutput,
+            format: "tsv",
+          });
+        }
+        if (sheetRes.success) {
+          deliveryStatus = "pasted_into_sheet";
+          notice = sheetRes.summary || `Done — pasted ${sheetRes.rows || ""} row(s) into ${sheetRes.verifiedCell || targetCell}.`;
+        } else if (sheetRes.errorType === "collision_warning" || sheetRes.stopRetrying) {
+          deliveryStatus = "shown_in_result_card";
+          notice = sheetRes.message || sheetRes.error_message || "Paused before overwriting existing sheet cells.";
+        } else {
+          deliveryStatus = "shown_in_result_card";
+          notice = `Finished — output is ready in the result card, but couldn't paste into ${targetCell || res.column || "sheet"}: ${sheetRes.error_message || "unknown error"}.`;
+        }
+      } else if (deliveryMode === "insert_active" && typeof curTabId === "number") {
+        try {
+          const insertRes = await sendTabMessageWithEnsure(curTabId, {
+            type: "SKYDIVE_INSERT_TEXT",
+            text: finalOutput,
+          });
+          if (insertRes?.ok) {
+            deliveryStatus = "inserted_into_active_editor";
+          }
+        } catch {
+          // Fall back to overlay card.
+        }
+      }
+
+      if (
+        deliveryMode === "overlay_card" ||
+        (deliveryMode !== "summary_only" &&
+          deliveryStatus !== "pasted_into_sheet" &&
+          deliveryStatus !== "inserted_into_active_editor")
+      ) {
+        if (typeof curTabId === "number") {
+          try {
+            await sendTabMessageWithEnsure(curTabId, {
+              type: "SKYDIVE_RESULT_CARD",
+              show: true,
+              payload: lastWorkerResult,
+            });
+            deliveryStatus = "shown_in_result_card";
+          } catch {
+            deliveryStatus = "saved_in_popup";
+          }
+        } else {
+          deliveryStatus = "saved_in_popup";
+        }
+      }
+
+      retryGuard.recordSuccess("delegate_complex_task");
+      if (
+        currentResponseMode !== "quiet" ||
+        (deliveryStatus !== "pasted_into_sheet" && deliveryStatus !== "inserted_into_active_editor")
+      ) {
+        notifyJobComplete(notice);
+      }
+    } catch (err) {
+      if (epoch === executionEpoch && !job.cancelled) {
+        activeJob = null;
+        await hideOverlayEverywhere();
+        notifyJobComplete(`Task failed: ${err?.message || "Unexpected worker error."}`);
+      }
+    } finally {
+      if (activeJob?.id === jobId) {
+        activeJob = null;
+        await hideOverlayEverywhere();
+      }
+    }
+  })();
+
+  return {
+    success: true,
+    ok: true,
+    status: "started",
+    job_id: jobId,
+    model: shortModel,
+    message: "Running in background. Voice remains free; user can say stop or cancel anytime.",
+  };
+}
+
+/**
+ * Atomic 3-tier code injection into the active tab:
+ *   Tier 1: Native editor API (Monaco, CodeMirror 5, CodeMirror 6, Ace) in MAIN world
+ *   Tier 2: Plain <textarea>/<input>/contenteditable via content.js (native value setter)
+ *   Tier 3: Clipboard write + atomic CDP Ctrl+A / Ctrl+V (Meta+V on macOS)
+ */
+async function injectCodeIntoTab(tabId, { code, replace = true } = {}) {
+  let tab;
+  try {
+    tab = await chrome.tabs.get(tabId);
+  } catch {
+    return { ok: false, reason: "tab_not_found" };
+  }
+  if (isRestrictedUrl(tab.url || tab.pendingUrl || "")) {
+    return { ok: false, reason: "restricted_page" };
+  }
+
+  // Tier 1: Native Web Editor APIs in MAIN world.
+  try {
+    const [execRes] = await chrome.scripting.executeScript({
+      target: { tabId },
+      world: "MAIN",
+      func: (codeText, shouldReplace) => {
+        // Monaco Editor (VS Code Web, StackBlitz, CodeSandbox)
+        try {
+          if (globalThis.monaco?.editor?.getModels) {
+            const editors = globalThis.monaco.editor.getEditors?.() || [];
+            const focused = editors.find((e) => e.hasTextFocus?.()) || editors[0];
+            const model = focused?.getModel?.() || globalThis.monaco.editor.getModels()[0];
+            if (model) {
+              if (shouldReplace || !focused) {
+                model.setValue(codeText);
+              } else {
+                const sel = focused.getSelection();
+                focused.executeEdits("skydive", [{ range: sel, text: codeText, forceMoveMarkers: true }]);
+              }
+              return { ok: true, method: "monaco" };
+            }
+          }
+        } catch {}
+
+        // CodeMirror 5 (CodePen, JSFiddle)
+        try {
+          const cmNodes = Array.from(document.querySelectorAll(".CodeMirror"));
+          const cmEl = cmNodes.find((el) => el.contains(document.activeElement)) || cmNodes[0];
+          const cm = cmEl?.CodeMirror;
+          if (cm && typeof cm.setValue === "function") {
+            if (shouldReplace) {
+              cm.setValue(codeText);
+            } else {
+              cm.replaceSelection(codeText);
+            }
+            return { ok: true, method: "codemirror5" };
+          }
+        } catch {}
+
+        // CodeMirror 6 (Replit, modern editors)
+        try {
+          const cm6Nodes = Array.from(document.querySelectorAll(".cm-editor"));
+          const cm6El = cm6Nodes.find((el) => el.contains(document.activeElement)) || cm6Nodes[0];
+          const view = cm6El?.querySelector(".cm-content")?.cmView?.view || cm6El?.cmView?.view;
+          if (view && view.state && typeof view.dispatch === "function") {
+            const from = shouldReplace ? 0 : view.state.selection.main.from;
+            const to = shouldReplace ? view.state.doc.length : view.state.selection.main.to;
+            view.dispatch({ changes: { from, to, insert: codeText } });
+            return { ok: true, method: "codemirror6" };
+          }
+        } catch {}
+
+        // Ace Editor
+        try {
+          if (globalThis.ace?.edit) {
+            const aceNodes = Array.from(document.querySelectorAll(".ace_editor"));
+            const aceEl = aceNodes.find((el) => el.contains(document.activeElement)) || aceNodes[0];
+            if (aceEl) {
+              const editor = globalThis.ace.edit(aceEl);
+              if (editor && typeof editor.setValue === "function") {
+                if (shouldReplace) {
+                  editor.setValue(codeText, -1);
+                } else {
+                  editor.insert(codeText);
+                }
+                return { ok: true, method: "ace" };
+              }
+            }
+          }
+        } catch {}
+
+        return { ok: false, reason: "no_native_editor" };
+      },
+      args: [code, Boolean(replace)],
+    });
+    if (execRes?.result?.ok) {
+      return execRes.result;
+    }
+  } catch {
+    // Fall through to Tier 2.
+  }
+
+  // Tier 2: Plain <textarea>/<input>/contenteditable via content.js (native setter).
+  try {
+    const insertRes = await sendTabMessageWithEnsure(tabId, {
+      type: "SKYDIVE_INSERT_TEXT",
+      text: code,
+      replace: Boolean(replace),
+    });
+    if (insertRes?.ok) {
+      return { ok: true, method: "textarea_or_editable" };
+    }
+  } catch {
+    // Fall through to Tier 3.
+  }
+
+  // Tier 3: Atomic Clipboard Paste fallback via CDP Ctrl+A / Ctrl+V (Meta+V on macOS).
+  try {
+    const [clipRes] = await chrome.scripting.executeScript({
+      target: { tabId },
+      func: async (textToCopy) => {
+        const active = document.activeElement;
+        if (!active || active === document.body || active === document.documentElement) {
+          return { ok: false, reason: "no_editor_focused" };
+        }
+        try {
+          await navigator.clipboard.writeText(textToCopy);
+          return { ok: true, isMac: /Mac|iPhone|iPad/i.test(navigator.platform || "") };
+        } catch {
+          return { ok: false, reason: "clipboard_denied" };
+        }
+      },
+      args: [code],
+    });
+    if (clipRes?.result?.ok) {
+      const mod = clipRes.result.isMac ? "Meta" : "Control";
+      await withDebugger(tabId, async (debuggee) => {
+        if (replace) {
+          await cdpDispatchKey(debuggee, `${mod}+a`);
+        }
+        await cdpDispatchKey(debuggee, `${mod}+v`);
+      });
+      return { ok: true, method: "clipboard_paste" };
+    }
+  } catch {
+    // Fall through cleanly to no_editor_focused.
+  }
+
+  return { ok: false, reason: "no_editor_focused" };
+}
+
+async function handleWriteCode(args = {}) {
+  if (activeJob) {
+    return {
+      success: false,
+      ok: false,
+      stopRetrying: true,
+      error_code: "ERR_PERMISSION_DENIED",
+      error_message: "A Flash-Lite task is already running. Wait for it or call cancel_active_task first.",
+    };
+  }
+
+  const cfg = await getConfig();
+  const prompt = String(args.prompt || "").trim();
+  const language = String(args.language || "html").trim().toLowerCase();
+  const filename = String(args.filename || "").trim();
+  const target = String(args.target || "auto").trim().toLowerCase();
+  const replace = args.replace !== false;
+  const primaryModel = cfg.workerPrimaryModel || "gemini-3.5-flash-lite";
+  const fallbackModel = cfg.workerFallbackModel || "gemini-3.1-flash-lite";
+  const shortModel = primaryModel.replace(/^models\//, "");
+  const thinkingLevel =
+    language === "html" && String(cfg.workerThinkingLevel || "").toUpperCase() === "LOW"
+      ? "MEDIUM"
+      : cfg.workerThinkingLevel || "MEDIUM";
+
+  const activeTabId = await resolveActiveNormalTabId();
+  jobSeq += 1;
+  const jobId = `job_${jobSeq}`;
+  const epoch = executionEpoch;
+  const abortController = new AbortController();
+  const job = {
+    id: jobId,
+    kind: "write_code",
+    label: filename || prompt.slice(0, 48),
+    model: shortModel,
+    startedAt: Date.now(),
+    abortController,
+    cancelled: false,
+  };
+  activeJob = job;
+
+  await syncToolOverlay(true, `Writing ${language} with ${shortModel}...`);
+
+  (async () => {
+    try {
+      const res = await runRawCodeTask({
+        apiKey: cfg.geminiApiKey,
+        prompt,
+        language,
+        filename,
+        primaryModel,
+        fallbackModel,
+        thinkingLevel,
+        signal: abortController.signal,
+      });
+
+      if (epoch !== executionEpoch || job.cancelled || res.aborted) {
+        return;
+      }
+
+      activeJob = null;
+      await hideOverlayEverywhere();
+
+      if (!res.success) {
+        notifyJobComplete(`Code generation failed: ${res.error_message || "Unknown error."}`);
+        return;
+      }
+
+      lastWorkerResult = {
+        title: res.filename || prompt.slice(0, 48),
+        summary: res.summary,
+        output: res.code,
+        outputType: "code",
+        language: res.language,
+        filename: res.filename,
+        modelUsed: res.modelUsed,
+        createdAt: Date.now(),
+      };
+
+      const curTabId = typeof activeTabId === "number" ? activeTabId : await resolveActiveNormalTabId();
+      let injected = false;
+      let notice = res.summary;
+
+      if ((target === "auto" || target === "editor") && typeof curTabId === "number") {
+        const injectRes = await injectCodeIntoTab(curTabId, { code: res.code, replace });
+        if (injectRes.ok) {
+          injected = true;
+          notice = `${res.summary} Inserted via ${injectRes.method}.`;
+        }
+      }
+
+      if (!injected && typeof curTabId === "number") {
+        try {
+          await sendTabMessageWithEnsure(curTabId, {
+            type: "SKYDIVE_RESULT_CARD",
+            show: true,
+            payload: lastWorkerResult,
+          });
+        } catch {
+          // Saved in popup fallback.
+        }
+      }
+
+      if (target === "preview" && (res.language === "html" || /\.html?$/i.test(res.filename))) {
+        try {
+          const dataUrl = `data:text/html;charset=utf-8,${encodeURIComponent(res.code)}`;
+          await chrome.tabs.create({ url: dataUrl, active: true });
+        } catch {
+          // Ignore preview tab errors.
+        }
+      }
+
+      if (!injected || currentResponseMode !== "quiet") {
+        notifyJobComplete(notice);
+      }
+    } catch (err) {
+      if (epoch === executionEpoch && !job.cancelled) {
+        activeJob = null;
+        await hideOverlayEverywhere();
+        notifyJobComplete(`Code generation failed: ${err?.message || "Unexpected error."}`);
+      }
+    } finally {
+      if (activeJob?.id === jobId) {
+        activeJob = null;
+        await hideOverlayEverywhere();
+      }
+    }
+  })();
+
+  return {
+    success: true,
+    ok: true,
+    status: "started",
+    job_id: jobId,
+    model: shortModel,
+    message: "Generating code in background. Voice remains free; user can say stop or cancel anytime.",
+  };
+}
+
+async function resolveActiveNormalTabId() {
+  let tabId = graphManager.graph.active_tab_id;
+  if (typeof tabId !== "number") {
+    try {
+      const [activeTab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+      tabId = activeTab?.id ?? null;
+    } catch {
+      tabId = null;
+    }
+  }
+  return tabId;
+}
+
+async function readEditorBufferFromTab(tabId) {
+  const [execRes] = await chrome.scripting.executeScript({
+    target: { tabId },
+    world: "MAIN",
+    func: () => {
+      try {
+        if (globalThis.monaco?.editor?.getModels) {
+          const editors = globalThis.monaco.editor.getEditors?.() || [];
+          const focused = editors.find((e) => e.hasTextFocus?.()) || editors[0];
+          const model = focused?.getModel?.() || globalThis.monaco.editor.getModels()[0];
+          if (model) {
+            return {
+              ok: true,
+              editorType: "monaco",
+              language: model.getLanguageId?.() || "",
+              text: model.getValue(),
+            };
+          }
+        }
+      } catch {}
+      try {
+        const cmNodes = Array.from(document.querySelectorAll(".CodeMirror"));
+        const cmEl = cmNodes.find((el) => el.contains(document.activeElement)) || cmNodes[0];
+        if (cmEl?.CodeMirror) {
+          return {
+            ok: true,
+            editorType: "codemirror5",
+            language: "",
+            text: cmEl.CodeMirror.getValue(),
+          };
+        }
+      } catch {}
+      try {
+        const cm6Nodes = Array.from(document.querySelectorAll(".cm-editor"));
+        const cm6El = cm6Nodes.find((el) => el.contains(document.activeElement)) || cm6Nodes[0];
+        const view = cm6El?.querySelector(".cm-content")?.cmView?.view || cm6El?.cmView?.view;
+        if (view?.state?.doc) {
+          return {
+            ok: true,
+            editorType: "codemirror6",
+            language: "",
+            text: view.state.doc.toString(),
+          };
+        }
+      } catch {}
+      try {
+        if (globalThis.ace?.edit) {
+          const aceNodes = Array.from(document.querySelectorAll(".ace_editor"));
+          const aceEl = aceNodes.find((el) => el.contains(document.activeElement)) || aceNodes[0];
+          if (aceEl) {
+            const editor = globalThis.ace.edit(aceEl);
+            if (editor?.getValue) {
+              return {
+                ok: true,
+                editorType: "ace",
+                language: "",
+                text: editor.getValue(),
+              };
+            }
+          }
+        }
+      } catch {}
+      const ta =
+        (document.activeElement?.tagName === "TEXTAREA" && document.activeElement) ||
+        document.querySelector("textarea");
+      if (ta) {
+        return {
+          ok: true,
+          editorType: "textarea",
+          language: "",
+          text: ta.value || "",
+        };
+      }
+      return { ok: false, reason: "no_editor_found" };
+    },
+  });
+  return execRes?.result || { ok: false, reason: "no_editor_found" };
+}
+
+async function scrollEditorToLine(tabId, lineNumber) {
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      world: "MAIN",
+      func: (line) => {
+        try {
+          if (globalThis.monaco?.editor?.getEditors) {
+            const editors = globalThis.monaco.editor.getEditors() || [];
+            const ed = editors.find((e) => e.hasTextFocus?.()) || editors[0];
+            if (ed?.revealLineInCenter) {
+              ed.revealLineInCenter(line);
+              return true;
+            }
+          }
+        } catch {}
+        try {
+          const cmNodes = Array.from(document.querySelectorAll(".CodeMirror"));
+          const cmEl = cmNodes.find((el) => el.contains(document.activeElement)) || cmNodes[0];
+          if (cmEl?.CodeMirror?.scrollIntoView) {
+            cmEl.CodeMirror.scrollIntoView({ line: Math.max(0, line - 1), ch: 0 }, 80);
+            return true;
+          }
+        } catch {}
+        try {
+          const cm6Nodes = Array.from(document.querySelectorAll(".cm-editor"));
+          const cm6El = cm6Nodes.find((el) => el.contains(document.activeElement)) || cm6Nodes[0];
+          const view = cm6El?.querySelector(".cm-content")?.cmView?.view || cm6El?.cmView?.view;
+          if (view?.state?.doc) {
+            const clamped = Math.max(1, Math.min(line, view.state.doc.lines));
+            const pos = view.state.doc.line(clamped).from;
+            view.dispatch({ selection: { anchor: pos }, scrollIntoView: true });
+            return true;
+          }
+        } catch {}
+        try {
+          if (globalThis.ace?.edit) {
+            const aceNodes = Array.from(document.querySelectorAll(".ace_editor"));
+            const aceEl = aceNodes.find((el) => el.contains(document.activeElement)) || aceNodes[0];
+            if (aceEl) {
+              const ed = globalThis.ace.edit(aceEl);
+              if (ed?.scrollToLine) {
+                ed.scrollToLine(line, true, true, () => {});
+                return true;
+              }
+            }
+          }
+        } catch {}
+        return false;
+      },
+      args: [lineNumber],
+    });
+  } catch {
+    // Non-fatal.
+  }
+}
+
+async function handleReadCodeLines(args = {}) {
+  const tabId = await resolveActiveNormalTabId();
+  if (typeof tabId !== "number") {
+    return { success: false, error_code: "ERR_TAB_NOT_FOUND", error_message: "No active tab." };
+  }
+  const buf = await readEditorBufferFromTab(tabId);
+  if (!buf.ok) {
+    return {
+      success: false,
+      error_code: "ERR_ELEMENT_NOT_INTERACTABLE",
+      error_message: "No supported code editor (Monaco, CodeMirror, Ace, or textarea) found on this tab.",
+    };
+  }
+  const scrollToMatch = args.scroll_to_match !== false;
+  if (args.query) {
+    const res = searchCodeLines(buf.text, args.query);
+    if (scrollToMatch && res.matches.length > 0) {
+      await scrollEditorToLine(tabId, res.matches[0].line);
+    }
+    return {
+      success: true,
+      status: "ok",
+      editorType: buf.editorType,
+      language: buf.language,
+      totalLines: res.totalLines,
+      matches: res.matches,
+    };
+  }
+  const win = sliceCodeWindow(buf.text, {
+    startLine: args.start_line || 1,
+    endLine: args.end_line ?? null,
+  });
+  if (scrollToMatch) {
+    await scrollEditorToLine(tabId, win.startLine);
+  }
+  return {
+    success: true,
+    status: "ok",
+    editorType: buf.editorType,
+    language: buf.language,
+    totalLines: win.totalLines,
+    startLine: win.startLine,
+    endLine: win.endLine,
+    lines: win.formatted,
+  };
+}
+
+async function handleEditCodeLines(args = {}) {
+  const tabId = await resolveActiveNormalTabId();
+  if (typeof tabId !== "number") {
+    return { success: false, error_code: "ERR_TAB_NOT_FOUND", error_message: "No active tab." };
+  }
+  const buf = await readEditorBufferFromTab(tabId);
+  if (!buf.ok) {
+    return {
+      success: false,
+      error_code: "ERR_ELEMENT_NOT_INTERACTABLE",
+      error_message: "No supported code editor found on this tab.",
+    };
+  }
+  const splice = spliceCodeLines(buf.text, {
+    startLine: args.start_line,
+    endLine: args.end_line,
+    newCode: args.new_code,
+    expectedSnippet: args.expected_snippet || null,
+  });
+  if (!splice.ok) {
+    return {
+      success: false,
+      error_code: splice.error_code,
+      error_message: splice.error_message,
+      ...(splice.actualLines ? { actualLines: splice.actualLines } : {}),
+    };
+  }
+
+  await scrollEditorToLine(tabId, splice.startLine);
+
+  const [applyRes] = await chrome.scripting.executeScript({
+    target: { tabId },
+    world: "MAIN",
+    func: (s, e, insertText, fullNextText) => {
+      try {
+        if (globalThis.monaco?.editor?.getEditors) {
+          const editors = globalThis.monaco.editor.getEditors() || [];
+          const ed = editors.find((x) => x.hasTextFocus?.()) || editors[0];
+          const model = ed?.getModel?.();
+          if (ed && model) {
+            const isInsert = e < s;
+            const endLine = isInsert ? s : e;
+            const endCol = isInsert ? 1 : model.getLineMaxColumn(endLine);
+            const textToWrite = isInsert ? `${insertText}\n` : insertText;
+            ed.executeEdits("skydive", [
+              {
+                range: { startLineNumber: s, startColumn: 1, endLineNumber: endLine, endColumn: endCol },
+                text: textToWrite,
+                forceMoveMarkers: true,
+              },
+            ]);
+            ed.revealLineInCenter?.(s);
+            return { ok: true, editorType: "monaco" };
+          }
+        }
+      } catch {}
+      try {
+        const cmNodes = Array.from(document.querySelectorAll(".CodeMirror"));
+        const cmEl = cmNodes.find((el) => el.contains(document.activeElement)) || cmNodes[0];
+        const cm = cmEl?.CodeMirror;
+        if (cm && typeof cm.replaceRange === "function") {
+          const isInsert = e < s;
+          const from = { line: Math.max(0, s - 1), ch: 0 };
+          const endIdx = isInsert ? Math.max(0, s - 1) : Math.max(0, e - 1);
+          const to = isInsert ? from : { line: endIdx, ch: (cm.getLine(endIdx) || "").length };
+          cm.replaceRange(isInsert ? `${insertText}\n` : insertText, from, to);
+          cm.scrollIntoView?.(from, 80);
+          return { ok: true, editorType: "codemirror5" };
+        }
+      } catch {}
+      try {
+        const cm6Nodes = Array.from(document.querySelectorAll(".cm-editor"));
+        const cm6El = cm6Nodes.find((el) => el.contains(document.activeElement)) || cm6Nodes[0];
+        const view = cm6El?.querySelector(".cm-content")?.cmView?.view || cm6El?.cmView?.view;
+        if (view?.state?.doc && typeof view.dispatch === "function") {
+          const isInsert = e < s;
+          const doc = view.state.doc;
+          const fromLine = doc.line(Math.max(1, Math.min(s, doc.lines)));
+          const toLine = isInsert ? fromLine : doc.line(Math.max(1, Math.min(e, doc.lines)));
+          view.dispatch({
+            changes: {
+              from: fromLine.from,
+              to: isInsert ? fromLine.from : toLine.to,
+              insert: isInsert ? `${insertText}\n` : insertText,
+            },
+            scrollIntoView: true,
+          });
+          return { ok: true, editorType: "codemirror6" };
+        }
+      } catch {}
+      try {
+        if (globalThis.ace?.edit) {
+          const aceNodes = Array.from(document.querySelectorAll(".ace_editor"));
+          const aceEl = aceNodes.find((el) => el.contains(document.activeElement)) || aceNodes[0];
+          if (aceEl) {
+            const ed = globalThis.ace.edit(aceEl);
+            const session = ed?.getSession?.();
+            if (ed && session) {
+              ed.setValue(fullNextText, -1);
+              ed.scrollToLine?.(s, true, true, () => {});
+              return { ok: true, editorType: "ace" };
+            }
+          }
+        }
+      } catch {}
+      const ta =
+        (document.activeElement?.tagName === "TEXTAREA" && document.activeElement) ||
+        document.querySelector("textarea");
+      if (ta) {
+        const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+        if (setter) setter.call(ta, fullNextText);
+        else ta.value = fullNextText;
+        ta.dispatchEvent(new Event("input", { bubbles: true }));
+        ta.dispatchEvent(new Event("change", { bubbles: true }));
+        return { ok: true, editorType: "textarea" };
+      }
+      return { ok: false, reason: "apply_failed" };
+    },
+    args: [splice.startLine, splice.endLine, splice.insertText, splice.nextText],
+  });
+
+  if (!applyRes?.result?.ok) {
+    return {
+      success: false,
+      error_code: "ERR_ELEMENT_NOT_INTERACTABLE",
+      error_message: "Failed to apply line edit to editor.",
+    };
+  }
+  return {
+    success: true,
+    status: "ok",
+    editorType: applyRes.result.editorType,
+    startLine: splice.startLine,
+    endLine: splice.endLine,
+    replacedLineCount: splice.replacedLineCount,
+    newLineCount: splice.newLineCount,
+  };
+}
+
+async function dismissResultCard(tabId) {
+  if (typeof tabId !== "number") return;
+  try {
+    await chrome.tabs.sendMessage(tabId, { type: "SKYDIVE_RESULT_CARD", show: false });
+  } catch {
+    // Ignore tabs without content script.
+  }
+}
+
+const SHEET_CACHE_TTL_MS = 3000;
+let sheetCache = null;
+
+function invalidateSheetCache(tabId = null) {
+  if (tabId === null || !sheetCache || sheetCache.tabId === tabId) {
+    sheetCache = null;
+  }
+}
+
+/**
+ * Read live Google Sheets contents (zero OAuth) with 3s RAM cache:
+ *   1. Live-first path: save #t-name-box -> select A1:Z200 -> CDP Ctrl+C -> read clipboard -> restore
+ *   2. Fallback path: export?format=tsv&gid=<gid> with credentials: "include"
+ */
+async function readSheetTable(tabId, url, { forceClipboard = false, bypassCache = false } = {}) {
+  const parsed = extractSpreadsheetInfo(url);
+  if (!parsed) {
+    return { ok: false, error: "Active tab is not a valid Google Sheets URL." };
+  }
+
+  if (
+    !bypassCache &&
+    !forceClipboard &&
+    sheetCache &&
+    sheetCache.tabId === tabId &&
+    sheetCache.gid === parsed.gid &&
+    Date.now() - sheetCache.capturedAt < SHEET_CACHE_TTL_MS
+  ) {
+    return { ok: true, method: "ram_cache", grid: sheetCache.grid };
+  }
+
+  const saveGrid = (method, grid) => {
+    sheetCache = { tabId, gid: parsed.gid, grid, capturedAt: Date.now() };
+    return { ok: true, method, grid };
+  };
+
+  // Live-first path: in-tab A1:Z200 clipboard snapshot (sees unsaved column renames immediately).
+  try {
+    const cfg = await getConfig();
+    if (cfg.enableCdp && chrome.debugger) {
+      const tab = await chrome.tabs.get(tabId);
+      await focusTabForActivation(tab);
+      const isMac = await chrome.scripting
+        .executeScript({ target: { tabId }, func: () => /Mac|iPhone|iPad/i.test(navigator.platform || "") })
+        .then((r) => Boolean(r?.[0]?.result))
+        .catch(() => false);
+      const mod = isMac ? "Meta" : "Control";
+
+      const tsv = await withDebugger(tabId, async (debuggee) => {
+        await cdpDispatchKey(debuggee, "Escape");
+        await new Promise((r) => setTimeout(r, 50));
+        const prevBoxRes = await cdpEvaluate(
+          debuggee,
+          `(() => {
+            const b = document.querySelector('#t-name-box, input[aria-label="Name box"]');
+            return b ? { found: true, value: String(b.value || '').trim() } : { found: false, value: '' };
+          })()`
+        );
+        if (!prevBoxRes?.result?.value?.found) return null;
+        const prevSel = prevBoxRes.result.value.value;
+
+        const nav = await navigateNameBox(debuggee, mod, "A1:Z200");
+        if (!nav.ok) return null;
+        await cdpDispatchKey(debuggee, `${mod}+c`);
+        await new Promise((r) => setTimeout(r, 120));
+        const [clipRead] = await chrome.scripting.executeScript({
+          target: { tabId },
+          func: async () => {
+            try {
+              return await navigator.clipboard.readText();
+            } catch {
+              return null;
+            }
+          },
+        });
+        if (prevSel && prevSel.toUpperCase() !== "A1:Z200") {
+          navigateNameBox(debuggee, mod, prevSel).catch(() => {});
+        }
+        return clipRead?.result ?? null;
+      });
+      if (typeof tsv === "string" && tsv.replace(/\t/g, "").trim().length > 0) {
+        return saveGrid("live_clipboard", parseTsvGrid(tsv));
+      }
+    }
+  } catch {
+    // Fall through to export TSV fallback.
+  }
+
+  // Fallback path: export?format=tsv&gid=<gid> inside tab context so Google session cookies apply.
+  if (!forceClipboard) {
+    try {
+      const exportUrl = `https://docs.google.com/spreadsheets/d/${parsed.spreadsheetId}/export?format=tsv&gid=${parsed.gid}`;
+      const [fetchRes] = await chrome.scripting.executeScript({
+        target: { tabId },
+        func: async (u) => {
+          try {
+            const res = await fetch(u, { credentials: "include" });
+            if (!res.ok) return { ok: false, status: res.status };
+            const ct = (res.headers.get("content-type") || "").toLowerCase();
+            const text = await res.text();
+            if (ct.includes("text/html") || /^\s*<!doctype|^\s*<html/i.test(text)) {
+              return { ok: false, reason: "html_login_redirect" };
+            }
+            return { ok: true, tsv: text };
+          } catch (err) {
+            return { ok: false, reason: err?.message || "fetch_failed" };
+          }
+        },
+        args: [exportUrl],
+      });
+      if (fetchRes?.result?.ok && typeof fetchRes.result.tsv === "string") {
+        return saveGrid("export_tsv", parseTsvGrid(fetchRes.result.tsv));
+      }
+    } catch {
+      // Fall through to error.
+    }
+  }
+
+  return { ok: false, error: "Could not read Google Sheet contents." };
+}
+
+function normalizeCellForCompare(cellStr) {
+  return String(cellStr || "")
+    .replace(/^[^!]+!/, "")
+    .trim()
+    .toUpperCase();
+}
+
+async function readLiveActiveCellValue(debuggee) {
+  try {
+    const res = await cdpEvaluate(
+      debuggee,
+      `(() => {
+        const el =
+          document.querySelector('#t-formula-bar-input .cell-input') ||
+          document.querySelector('[aria-label="Formula bar"] .cell-input') ||
+          document.querySelector('#t-formula-bar-input') ||
+          document.querySelector('.cell-input');
+        if (!el) return '';
+        const raw = typeof el.value === 'string' ? el.value : (el.innerText ?? el.textContent ?? '');
+        return String(raw).replace(/\\u200b/g, '').trim();
+      })()`
+    );
+    return String(res?.result?.value ?? "").trim();
+  } catch {
+    return "";
+  }
+}
+
+async function navigateNameBox(debuggee, mod, targetCell) {
+  const want = normalizeCellForCompare(targetCell);
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    await cdpDispatchKey(debuggee, "Escape");
+    await new Promise((r) => setTimeout(r, 50));
+    const focusRes = await cdpEvaluate(
+      debuggee,
+      `(() => {
+        const box = document.querySelector('#t-name-box, input[aria-label="Name box"]');
+        if (!box) return { found: false };
+        box.focus();
+        box.select();
+        return { found: true };
+      })()`
+    );
+    if (!focusRes?.result?.value?.found) {
+      return { ok: false, found: false, actual: null };
+    }
+    await cdpDispatchKey(debuggee, `${mod}+a`);
+    await chrome.debugger.sendCommand(debuggee, "Input.insertText", { text: targetCell });
+    await cdpDispatchKey(debuggee, "Enter");
+    await new Promise((r) => setTimeout(r, 110));
+
+    const verifyRes = await cdpEvaluate(
+      debuggee,
+      `(() => {
+        const box = document.querySelector('#t-name-box, input[aria-label="Name box"]');
+        return box ? String(box.value || '').trim() : null;
+      })()`
+    );
+    const actual = verifyRes?.result?.value ?? null;
+    if (normalizeCellForCompare(actual) === want) {
+      return { ok: true, found: true, actual };
+    }
+  }
+  const finalCheck = await cdpEvaluate(
+    debuggee,
+    `(() => {
+      const box = document.querySelector('#t-name-box, input[aria-label="Name box"]');
+      return box ? String(box.value || '').trim() : null;
+    })()`
+  );
+  return { ok: false, found: true, actual: finalCheck?.result?.value ?? null };
+}
+
+async function executeVerifiedSingleCellUpdate(tabId, tab, update, { allowRetryLiveRead = true, tabUrl = "" } = {}) {
+  await focusTabForActivation(tab);
+  const isMac = await chrome.scripting
+    .executeScript({ target: { tabId }, func: () => /Mac|iPhone|iPad/i.test(navigator.platform || "") })
+    .then((r) => Boolean(r?.[0]?.result))
+    .catch(() => false);
+  const mod = isMac ? "Meta" : "Control";
+  const cleanValue = sanitizeSingleCellValue(update.value);
+
+  return await withDebugger(
+    tabId,
+    async (debuggee) => {
+      // Gate 2: Live pre-write column header verification (when updating by header name).
+      if (update.expectedHeader && update.headerCell) {
+        const hdrNav = await navigateNameBox(debuggee, mod, update.headerCell);
+        if (!hdrNav.ok) {
+          return {
+            ok: false,
+            error_code: "ERR_CELL_JUMP_FAILED",
+            error_message: hdrNav.found
+              ? `Could not select header cell ${update.headerCell} (landed on ${hdrNav.actual}).`
+              : "Google Sheets Name Box (#t-name-box) not found.",
+          };
+        }
+        const liveHeader = await readLiveActiveCellValue(debuggee);
+        if (!headersMatch(update.expectedHeader, liveHeader)) {
+          return {
+            ok: false,
+            headerMismatch: true,
+            allowRetryLiveRead,
+            error_code: "ERR_PERMISSION_DENIED",
+            error_message: `Column mismatch: ${update.headerCell} is '${liveHeader}', expected '${update.expectedHeader}'. Refusing to overwrite.`,
+          };
+        }
+      }
+
+      // Gate 1: Navigate deterministically to target cell and verify #t-name-box.
+      const nav = await navigateNameBox(debuggee, mod, update.cell);
+      if (!nav.ok) {
+        return {
+          ok: false,
+          error_code: "ERR_CELL_JUMP_FAILED",
+          error_message: nav.found
+            ? `Could not select target cell ${update.cell} (landed on ${nav.actual}). Aborting without writing.`
+            : "Google Sheets Name Box (#t-name-box) not found.",
+        };
+      }
+      const previousValue = await readLiveActiveCellValue(debuggee);
+
+      // Gate 3: Atomic single-cell write via clipboard paste + post-write readback.
+      const copyRes = await chrome.scripting.executeScript({
+        target: { tabId },
+        func: async (textToCopy) => {
+          try {
+            await navigator.clipboard.writeText(textToCopy);
+            return true;
+          } catch {
+            try {
+              const ta = document.createElement("textarea");
+              ta.value = textToCopy;
+              ta.style.cssText = "position:fixed;top:-9999px;left:-9999px;opacity:0;";
+              document.body.appendChild(ta);
+              ta.select();
+              const ok = document.execCommand("copy");
+              ta.remove();
+              return ok;
+            } catch {
+              return false;
+            }
+          }
+        },
+        args: [cleanValue],
+      });
+      if (!copyRes?.[0]?.result) {
+        return {
+          ok: false,
+          error_code: "ERR_PERMISSION_DENIED",
+          error_message: "Failed to copy sanitized cell value to clipboard.",
+        };
+      }
+      await cdpDispatchKey(debuggee, `${mod}+v`);
+      await new Promise((r) => setTimeout(r, 120));
+
+      // Re-select target cell (so user visually sees the edited cell & Enter didn't drift it)
+      // and verify the live Formula Bar readback value.
+      await navigateNameBox(debuggee, mod, update.cell);
+      const actualNewValue = await readLiveActiveCellValue(debuggee);
+      const verified = valuesMatchReadback(cleanValue, actualNewValue);
+
+      return {
+        ok: verified,
+        verified,
+        cell: update.cell,
+        header: update.expectedHeader || update.column || "",
+        previousValue,
+        newValue: actualNewValue,
+        error_code: verified ? null : "ERR_INPUT_NOT_ACCEPTED",
+        error_message: verified
+          ? null
+          : `Readback mismatch at ${update.cell}: expected '${cleanValue}', got '${actualNewValue}'.`,
+      };
+    },
+    { bringToFront: true }
+  );
+}
+
+async function handleSheetsWriteData(args = {}) {
+  const mode = String(args.mode || "write").trim().toLowerCase();
+  const tabId = await resolveActiveNormalTabId();
+  if (typeof tabId !== "number") {
+    return { success: false, error_code: "ERR_TAB_NOT_FOUND", error_message: "No active tab." };
+  }
+
+  let tab;
+  try {
+    tab = await chrome.tabs.get(tabId);
+  } catch {
+    return { success: false, error_code: "ERR_TAB_NOT_FOUND", error_message: "Tab not found." };
+  }
+  const tabUrl = String(tab.url || "");
+
+  if (mode === "inspect") {
+    const read = await readSheetTable(tabId, tabUrl);
+    if (!read.ok) {
+      return { success: false, error_code: "ERR_ELEMENT_NOT_INTERACTABLE", error_message: read.error };
+    }
+    const hint = inferNextSequenceHint(read.grid);
+    return {
+      success: true,
+      ok: true,
+      status: "ok",
+      method: read.method,
+      headerRowNumber: read.grid.headerRowNumber,
+      headers: hint.headers,
+      blankHeaderCols: read.grid.blankHeaderCols || [],
+      totalRows: read.grid.totalRows,
+      nextEmptyRow: read.grid.nextEmptyRow,
+      nextEmptyCell: hint.nextEmptyCell,
+      lastRowsPreview: hint.lastRowsPreview,
+      idHint: hint.idHint,
+    };
+  }
+
+  if (mode === "undo") {
+    await dismissResultCard(tabId);
+    await focusTabForActivation(tab);
+    const isMac = await chrome.scripting
+      .executeScript({ target: { tabId }, func: () => /Mac|iPhone|iPad/i.test(navigator.platform || "") })
+      .then((r) => Boolean(r?.[0]?.result))
+      .catch(() => false);
+    const mod = isMac ? "Meta" : "Control";
+    await withDebugger(
+      tabId,
+      async (debuggee) => {
+        await cdpDispatchKey(debuggee, "Escape");
+        await new Promise((r) => setTimeout(r, 50));
+        await cdpDispatchKey(debuggee, `${mod}+z`);
+      },
+      { bringToFront: true }
+    );
+    invalidateSheetCache(tabId);
+    return { success: true, ok: true, status: "ok", undone: true, summary: "Undid last Google Sheets change." };
+  }
+
+  if (mode === "clear_range") {
+    const validRange = validateRangeRef(args.range || args.cell);
+    if (!validRange.ok) {
+      return {
+        success: false,
+        ok: false,
+        stopRetrying: true,
+        errorType: "shape_mismatch",
+        error_code: "ERR_PERMISSION_DENIED",
+        error_message: validRange.error,
+      };
+    }
+    await dismissResultCard(tabId);
+    await focusTabForActivation(tab);
+    const isMac = await chrome.scripting
+      .executeScript({ target: { tabId }, func: () => /Mac|iPhone|iPad/i.test(navigator.platform || "") })
+      .then((r) => Boolean(r?.[0]?.result))
+      .catch(() => false);
+    const mod = isMac ? "Meta" : "Control";
+    const clearRes = await withDebugger(
+      tabId,
+      async (debuggee) => {
+        const nav = await navigateNameBox(debuggee, mod, validRange.range);
+        if (!nav.ok) {
+          return {
+            ok: false,
+            error_code: "ERR_CELL_JUMP_FAILED",
+            error_message: `Could not select range '${validRange.range}' (landed on ${nav.actual}).`,
+          };
+        }
+        await cdpDispatchKey(debuggee, "Delete");
+        await new Promise((r) => setTimeout(r, 80));
+        return { ok: true, clearedRange: validRange.range };
+      },
+      { bringToFront: true }
+    );
+    if (!clearRes?.ok) {
+      return { success: false, ok: false, error_code: clearRes?.error_code || "ERR_ELEMENT_NOT_INTERACTABLE", error_message: clearRes?.error_message || "Failed to clear range." };
+    }
+    invalidateSheetCache(tabId);
+    return {
+      success: true,
+      ok: true,
+      status: "ok",
+      clearedRange: validRange.range,
+      summary: `Cleared ${validRange.range}.`,
+    };
+  }
+
+  if (mode === "update_cell") {
+    const validCell = validateCellRef(args.cell);
+    if (!validCell.ok || validCell.cell.includes(":")) {
+      return {
+        success: false,
+        ok: false,
+        stopRetrying: true,
+        errorType: "shape_mismatch",
+        error_code: "ERR_PERMISSION_DENIED",
+        error_message: validCell.ok ? `update_cell expects a single cell, got range '${validCell.cell}'.` : validCell.error,
+      };
+    }
+    await dismissResultCard(tabId);
+    const res = await executeVerifiedSingleCellUpdate(
+      tabId,
+      tab,
+      {
+        cell: validCell.cell,
+        column: validCell.cell,
+        expectedHeader: "",
+        headerCell: "",
+        value: sanitizeSingleCellValue(args.value ?? args.data ?? ""),
+      },
+      { allowRetryLiveRead: false, tabUrl }
+    );
+    if (!res.ok) {
+      return {
+        success: false,
+        ok: false,
+        verified: false,
+        error_code: res.error_code || "ERR_ELEMENT_NOT_INTERACTABLE",
+        error_message: res.error_message || "Failed to update cell.",
+      };
+    }
+    invalidateSheetCache(tabId);
+    return {
+      success: true,
+      ok: true,
+      status: "ok",
+      verified: true,
+      cell: res.cell,
+      previousValue: res.previousValue,
+      newValue: res.newValue,
+      summary: `Updated ${res.cell} from '${res.previousValue}' to '${res.newValue}' (verified).`,
+    };
+  }
+
+  if (mode === "fill_column") {
+    await dismissResultCard(tabId);
+    const ser = buildColumnFillTsv(args.values);
+    if (!ser.ok) {
+      return {
+        success: false,
+        ok: false,
+        stopRetrying: true,
+        errorType: ser.errorType || "shape_mismatch",
+        error_code: "ERR_PERMISSION_DENIED",
+        error_message: ser.error,
+      };
+    }
+    const read = await readSheetTable(tabId, tabUrl);
+    if (!read.ok) {
+      return { success: false, ok: false, error_code: "ERR_ELEMENT_NOT_INTERACTABLE", error_message: read.error };
+    }
+    const resolvedCol = resolveColumnStrict(args.column, read.grid.headers);
+    if (!resolvedCol.ok) {
+      return {
+        success: false,
+        ok: false,
+        stopRetrying: true,
+        errorType: "column_mismatch",
+        error_code: "ERR_PERMISSION_DENIED",
+        error_message: resolvedCol.error,
+        availableHeaders: resolvedCol.availableHeaders,
+      };
+    }
+    const headerRowNumber = read.grid.headerRowNumber || 1;
+    const startRow =
+      Number.isInteger(args.start_row) && args.start_row >= 1
+        ? args.start_row
+        : headerRowNumber + 1;
+    const existingCells = [];
+    for (let i = 0; i < ser.rows; i += 1) {
+      const targetRow = startRow + i;
+      const dataIdx = targetRow - (headerRowNumber + 1);
+      existingCells.push(dataIdx >= 0 ? String(read.grid.rows[dataIdx]?.[resolvedCol.index] ?? "") : "");
+    }
+    const colCheck = detectColumnCollision(existingCells, ser.values, {
+      startRow,
+      columnLetter: resolvedCol.letter,
+      force: Boolean(args.force),
+    });
+    if (!colCheck.ok) {
+      return {
+        success: false,
+        ok: false,
+        ...colCheck,
+        error_code: "ERR_PERMISSION_DENIED",
+        error_message: colCheck.message,
+      };
+    }
+
+    const topCell = `${resolvedCol.letter}${startRow}`;
+    const bottomCell = `${resolvedCol.letter}${startRow + ser.rows - 1}`;
+    await focusTabForActivation(tab);
+    const isMac = await chrome.scripting
+      .executeScript({ target: { tabId }, func: () => /Mac|iPhone|iPad/i.test(navigator.platform || "") })
+      .then((r) => Boolean(r?.[0]?.result))
+      .catch(() => false);
+    const mod = isMac ? "Meta" : "Control";
+
+    const fillRes = await withDebugger(
+      tabId,
+      async (debuggee) => {
+        // Only run Gate 2 live header check when caller referenced column by header name.
+        if (!resolvedCol.isLetterInput && resolvedCol.header) {
+          const hdrCell = `${resolvedCol.letter}${headerRowNumber}`;
+          const hdrNav = await navigateNameBox(debuggee, mod, hdrCell);
+          if (!hdrNav.ok) {
+            return { ok: false, error_code: "ERR_CELL_JUMP_FAILED", error_message: `Could not verify header cell ${hdrCell}.` };
+          }
+          const liveHeader = await readLiveActiveCellValue(debuggee);
+          if (!headersMatch(resolvedCol.header, liveHeader)) {
+            return {
+              ok: false,
+              stopRetrying: true,
+              errorType: "column_mismatch",
+              error_code: "ERR_PERMISSION_DENIED",
+              error_message: `Column mismatch: ${hdrCell} is '${liveHeader}', expected '${resolvedCol.header}'.`,
+            };
+          }
+        }
+        const nav = await navigateNameBox(debuggee, mod, topCell);
+        if (!nav.ok) {
+          return { ok: false, error_code: "ERR_CELL_JUMP_FAILED", error_message: `Could not select ${topCell}.` };
+        }
+        const copyRes = await chrome.scripting.executeScript({
+          target: { tabId },
+          func: async (textToCopy) => {
+            try {
+              await navigator.clipboard.writeText(textToCopy);
+              return true;
+            } catch {
+              try {
+                const ta = document.createElement("textarea");
+                ta.value = textToCopy;
+                ta.style.cssText = "position:fixed;top:-9999px;left:-9999px;opacity:0;";
+                document.body.appendChild(ta);
+                ta.select();
+                const ok = document.execCommand("copy");
+                ta.remove();
+                return ok;
+              } catch {
+                return false;
+              }
+            }
+          },
+          args: [ser.tsv],
+        });
+        if (!copyRes?.[0]?.result) {
+          return { ok: false, error_code: "ERR_PERMISSION_DENIED", error_message: "Failed to write column TSV to clipboard." };
+        }
+        await cdpDispatchKey(debuggee, `${mod}+v`);
+        await new Promise((r) => setTimeout(r, 150));
+        await navigateNameBox(debuggee, mod, topCell);
+        const topRead = await readLiveActiveCellValue(debuggee);
+        await navigateNameBox(debuggee, mod, bottomCell);
+        const bottomRead = await readLiveActiveCellValue(debuggee);
+        const verified =
+          valuesMatchReadback(ser.values[0], topRead) &&
+          valuesMatchReadback(ser.values[ser.rows - 1], bottomRead);
+        return { ok: true, verified, topRead, bottomRead };
+      },
+      { bringToFront: true }
+    );
+    if (!fillRes?.ok) {
+      return { success: false, ok: false, ...fillRes };
+    }
+    invalidateSheetCache(tabId);
+    const rangeLabel = ser.rows === 1 ? topCell : `${topCell}:${bottomCell}`;
+    return {
+      success: true,
+      ok: true,
+      status: "ok",
+      verified: fillRes.verified,
+      column: resolvedCol.header || resolvedCol.letter,
+      range: rangeLabel,
+      rows: ser.rows,
+      cols: 1,
+      summary: `Filled ${resolvedCol.header || resolvedCol.letter} (${rangeLabel}) with ${ser.rows} value(s).`,
+    };
+  }
+
+  if (mode === "append_rows") {
+    await dismissResultCard(tabId);
+    const read = await readSheetTable(tabId, tabUrl);
+    if (!read.ok) {
+      return { success: false, ok: false, error_code: "ERR_ELEMENT_NOT_INTERACTABLE", error_message: read.error };
+    }
+    const ser = buildRowsAppendTsv(args.rows, read.grid.headers, { skipHeaderIfMatches: true });
+    if (!ser.ok) {
+      return {
+        success: false,
+        ok: false,
+        stopRetrying: true,
+        errorType: ser.errorType || "shape_mismatch",
+        error_code: "ERR_PERMISSION_DENIED",
+        error_message: ser.error,
+        ...(ser.expectedCols ? { expectedCols: ser.expectedCols } : {}),
+        ...(ser.actualRowLengths ? { actualRowLengths: ser.actualRowLengths } : {}),
+      };
+    }
+    if (!args.force) {
+      const dupCheck = detectDuplicateAppend(read.grid, ser.tsv);
+      if (dupCheck.duplicateDetected) {
+        return {
+          success: false,
+          ok: false,
+          stopRetrying: true,
+          errorType: "duplicate_detected",
+          duplicateDetected: true,
+          existingRow: dupCheck.existingRow,
+          matchedValue: dupCheck.matchedValue,
+          suggestion: dupCheck.suggestion,
+          error_code: "ERR_PERMISSION_DENIED",
+          error_message: `Blocked duplicate append: '${dupCheck.matchedValue}' already exists at row ${dupCheck.existingRow}. ${dupCheck.suggestion}`,
+        };
+      }
+    }
+    const targetCell = read.grid.nextEmptyCell;
+    await focusTabForActivation(tab);
+    const isMac = await chrome.scripting
+      .executeScript({ target: { tabId }, func: () => /Mac|iPhone|iPad/i.test(navigator.platform || "") })
+      .then((r) => Boolean(r?.[0]?.result))
+      .catch(() => false);
+    const mod = isMac ? "Meta" : "Control";
+    const appendRes = await withDebugger(
+      tabId,
+      async (debuggee) => {
+        const nav = await navigateNameBox(debuggee, mod, targetCell);
+        if (!nav.ok) {
+          return { ok: false, error_code: "ERR_CELL_JUMP_FAILED", error_message: `Could not select ${targetCell}.` };
+        }
+        const copyRes = await chrome.scripting.executeScript({
+          target: { tabId },
+          func: async (textToCopy) => {
+            try {
+              await navigator.clipboard.writeText(textToCopy);
+              return true;
+            } catch {
+              try {
+                const ta = document.createElement("textarea");
+                ta.value = textToCopy;
+                ta.style.cssText = "position:fixed;top:-9999px;left:-9999px;opacity:0;";
+                document.body.appendChild(ta);
+                ta.select();
+                const ok = document.execCommand("copy");
+                ta.remove();
+                return ok;
+              } catch {
+                return false;
+              }
+            }
+          },
+          args: [ser.tsv],
+        });
+        if (!copyRes?.[0]?.result) {
+          return { ok: false, error_code: "ERR_PERMISSION_DENIED", error_message: "Failed to write rows TSV to clipboard." };
+        }
+        await cdpDispatchKey(debuggee, `${mod}+v`);
+        return { ok: true, cell: targetCell };
+      },
+      { bringToFront: true }
+    );
+    if (!appendRes?.ok) {
+      return { success: false, ok: false, ...appendRes };
+    }
+    invalidateSheetCache(tabId);
+    return {
+      success: true,
+      ok: true,
+      status: "ok",
+      cell: targetCell,
+      rows: ser.rows,
+      cols: ser.cols,
+      summary: `Appended ${ser.rows} row(s) starting at ${targetCell}.`,
+    };
+  }
+
+  if (mode === "update_row") {
+    await dismissResultCard(tabId);
+    const runUpdateAttempt = async (forceClipboard = false) => {
+      const read = await readSheetTable(tabId, tabUrl, { forceClipboard });
+      let grid = read.ok ? read.grid : null;
+      let matchedRowNumber = null;
+      let lookupMethod = read.ok ? read.method : null;
+
+      if (grid) {
+        const rowMatch = findRowMatches(grid, {
+          match: args.match ?? null,
+          rowNumber: args.row ?? null,
+        });
+        if (rowMatch.ok) {
+          matchedRowNumber = rowMatch.rowNumber;
+        } else if (rowMatch.ambiguousMatches?.length > 1) {
+          return {
+            success: false,
+            error_code: "ERR_ELEMENT_NOT_INTERACTABLE",
+            error_message: `${rowMatch.error} Did not create a new row.`,
+            ambiguousMatches: rowMatch.ambiguousMatches,
+            availableHeaders: grid.headers,
+          };
+        }
+      }
+
+      // Live Google Sheets Ctrl+F fallback when export?format=tsv failed or missed a newly added row.
+      if (matchedRowNumber === null && args.match) {
+        const ctrlF = await findRowViaSheetsCtrlF(tabId, tab, String(args.match));
+        if (!ctrlF.ok) {
+          return {
+            success: false,
+            error_code: "ERR_ELEMENT_NOT_INTERACTABLE",
+            error_message: ctrlF.ambiguous
+              ? `Multiple rows (${ctrlF.matchCount}) matched '${args.match}' in live Find. Specify a row number or unique ID — did not create a new row.`
+              : `Could not find unique row for '${args.match}' — did not create a new row.`,
+            ...(ctrlF.ambiguous ? { ambiguous: true, matchCount: ctrlF.matchCount } : {}),
+            ...(ctrlF.notFound ? { notFound: true } : {}),
+            ...(grid?.headers ? { availableHeaders: grid.headers } : {}),
+          };
+        }
+        matchedRowNumber = ctrlF.row;
+        lookupMethod = "sheets_ctrl_f";
+      }
+
+      if (matchedRowNumber === null) {
+        return {
+          success: false,
+          error_code: "ERR_ELEMENT_NOT_INTERACTABLE",
+          error_message: `Could not find unique row for '${args.match ?? args.row}' — did not create a new row.`,
+          ...(grid?.headers ? { availableHeaders: grid.headers } : {}),
+        };
+      }
+
+      // If export was unavailable or forceClipboard requested, read live Row 1 headers directly.
+      if (!grid || !Array.isArray(grid.headers) || grid.headers.length === 0) {
+        const liveHdr = await readHeaderRowLive(tabId, tab);
+        if (!liveHdr.ok) {
+          return {
+            success: false,
+            error_code: "ERR_ELEMENT_NOT_INTERACTABLE",
+            error_message: liveHdr.error || "Could not read live column headers from Row 1.",
+          };
+        }
+        grid = {
+          headers: liveHdr.headers,
+          headerRowNumber: 1,
+          rows: [],
+          totalRows: matchedRowNumber,
+          nextEmptyRow: matchedRowNumber + 1,
+          nextEmptyCell: `A${matchedRowNumber + 1}`,
+        };
+      }
+
+      const mapped = buildRowCellUpdates(grid, matchedRowNumber, args.updates || {});
+      if (!mapped.ok) {
+        return {
+          success: false,
+          error_code: "ERR_PERMISSION_DENIED",
+          error_message: mapped.errors.join("; ") || "No valid column updates provided.",
+          availableHeaders: grid.headers,
+        };
+      }
+
+      const updatedCells = [];
+      for (const u of mapped.updates) {
+        const res = await executeVerifiedSingleCellUpdate(tabId, tab, u, {
+          allowRetryLiveRead: !forceClipboard,
+          tabUrl,
+        });
+        if (!res.ok) {
+          if (res.headerMismatch && !forceClipboard) {
+            return { retryWithClipboard: true, error: res.error_message };
+          }
+          return {
+            success: false,
+            verified: false,
+            error_code: res.error_code || "ERR_ELEMENT_NOT_INTERACTABLE",
+            error_message: res.error_message || "Failed to update cell.",
+          };
+        }
+        updatedCells.push({
+          cell: res.cell,
+          header: res.header,
+          previousValue: res.previousValue,
+          newValue: res.newValue,
+          verified: true,
+        });
+      }
+
+      const first = updatedCells[0];
+      const summary = first
+        ? `Updated ${args.match || `row ${matchedRowNumber}`}'s ${first.header || "cell"} at ${first.cell} from '${first.previousValue}' to '${first.newValue}' (verified).`
+        : `Updated row ${matchedRowNumber} (verified).`;
+      return {
+        success: true,
+        status: "ok",
+        verified: true,
+        lookupMethod,
+        matchedRow: matchedRowNumber,
+        updatedCells,
+        summary,
+      };
+    };
+
+    const firstAttempt = await runUpdateAttempt(false);
+    if (firstAttempt?.retryWithClipboard) {
+      const secondAttempt = await runUpdateAttempt(true);
+      if (secondAttempt?.success) invalidateSheetCache(tabId);
+      return secondAttempt;
+    }
+    if (firstAttempt?.success) invalidateSheetCache(tabId);
+    return firstAttempt;
+  }
+
+  let targetCell = args.cell;
+  let rawData = args.data;
+  if (mode === "append") {
+    const read = await readSheetTable(tabId, tabUrl);
+    if (!read.ok) {
+      return { success: false, error_code: "ERR_ELEMENT_NOT_INTERACTABLE", error_message: read.error };
+    }
+    targetCell = read.grid.nextEmptyCell;
+    const conv = convertTableToTsv(rawData, args.format || "auto");
+    rawData = stripHeaderIfRequested(conv.tsv, false);
+    const dupCheck = detectDuplicateAppend(read.grid, rawData);
+    if (dupCheck.duplicateDetected) {
+      return {
+        success: false,
+        duplicateDetected: true,
+        existingRow: dupCheck.existingRow,
+        matchedValue: dupCheck.matchedValue,
+        suggestion: dupCheck.suggestion,
+        error_code: "ERR_PERMISSION_DENIED",
+        error_message: `Blocked duplicate append: '${dupCheck.matchedValue}' already exists at row ${dupCheck.existingRow}. ${dupCheck.suggestion}`,
+      };
+    }
+  }
+
+  const valid = validateCellRef(targetCell);
+  if (!valid.ok) {
+    return { success: false, error_code: "ERR_PERMISSION_DENIED", error_message: valid.error };
+  }
+  const { tsv, rows, cols } = convertTableToTsv(rawData, mode === "append" ? "tsv" : args.format || "auto");
+  if (!tsv) {
+    return { success: false, error_code: "ERR_PERMISSION_DENIED", error_message: "No data to write." };
+  }
+
+  await dismissResultCard(tabId);
+  await focusTabForActivation(tab);
+
+  const isMac = await chrome.scripting
+    .executeScript({ target: { tabId }, func: () => /Mac|iPhone|iPad/i.test(navigator.platform || "") })
+    .then((r) => Boolean(r?.[0]?.result))
+    .catch(() => false);
+  const mod = isMac ? "Meta" : "Control";
+
+  const result = await withDebugger(
+    tabId,
+    async (debuggee) => {
+      // 1. Exit any active cell editor or Formula Bar trap.
+      await cdpDispatchKey(debuggee, "Escape");
+      await new Promise((r) => setTimeout(r, 60));
+
+      // 2. Focus Name Box, enter cell ref, press Enter (jumps to cell & focuses grid).
+      const jump = async () => {
+        const res = await cdpEvaluate(
+          debuggee,
+          `(() => {
+            const box = document.querySelector('#t-name-box, input[aria-label="Name box"]');
+            if (!box) return { found: false };
+            box.focus();
+            box.select();
+            return { found: true };
+          })()`
+        );
+        if (!res?.result?.value?.found) return { found: false, verified: null };
+        await cdpDispatchKey(debuggee, `${mod}+a`);
+        await chrome.debugger.sendCommand(debuggee, "Input.insertText", { text: valid.cell });
+        await cdpDispatchKey(debuggee, "Enter");
+        await new Promise((r) => setTimeout(r, 110));
+        const verifyRes = await cdpEvaluate(
+          debuggee,
+          `(() => {
+            const box = document.querySelector('#t-name-box, input[aria-label="Name box"]');
+            return box ? String(box.value || '').trim() : null;
+          })()`
+        );
+        return { found: true, verified: verifyRes?.result?.value ?? null };
+      };
+
+      let jumpRes = await jump();
+      if (!jumpRes.found) {
+        return {
+          success: false,
+          error_code: "ERR_ELEMENT_NOT_INTERACTABLE",
+          error_message: "Google Sheets Name Box (#t-name-box) not found on this tab.",
+        };
+      }
+      if ((jumpRes.verified || "").toUpperCase() !== valid.cell.toUpperCase()) {
+        jumpRes = await jump();
+      }
+
+      // 3. Copy TSV cleanly inside tab (clipboard API with hidden textarea execCommand fallback).
+      const copyRes = await chrome.scripting.executeScript({
+        target: { tabId },
+        func: async (textToCopy) => {
+          try {
+            await navigator.clipboard.writeText(textToCopy);
+            return true;
+          } catch {
+            try {
+              const ta = document.createElement("textarea");
+              ta.value = textToCopy;
+              ta.style.cssText = "position:fixed;top:-9999px;left:-9999px;opacity:0;";
+              document.body.appendChild(ta);
+              ta.select();
+              const ok = document.execCommand("copy");
+              ta.remove();
+              return ok;
+            } catch {
+              return false;
+            }
+          }
+        },
+        args: [tsv],
+      });
+      if (!copyRes?.[0]?.result) {
+        return {
+          success: false,
+          error_code: "ERR_PERMISSION_DENIED",
+          error_message: "Failed to write TSV data to clipboard.",
+        };
+      }
+
+      // 4. Atomic Ctrl+V paste into Google Sheets grid.
+      await cdpDispatchKey(debuggee, `${mod}+v`);
+      return {
+        success: true,
+        status: "ok",
+        cell: valid.cell,
+        verifiedCell: jumpRes.verified || valid.cell,
+        rows,
+        cols,
+      };
+    },
+    { bringToFront: true }
+  );
+
+  if (result?.success) {
+    invalidateSheetCache(tabId);
+  }
+  return result;
+}
+
+async function findRowViaSheetsCtrlF(tabId, tab, matchText) {
+  const query = String(matchText || "").trim();
+  if (!query) return { ok: false, notFound: true, error: "Empty match query." };
+  const cfg = await getConfig();
+  if (!cfg.enableCdp || !chrome.debugger) {
+    return { ok: false, error: "CDP Assist is disabled; cannot run live Ctrl+F lookup." };
+  }
+  await focusTabForActivation(tab);
+  const isMac = await chrome.scripting
+    .executeScript({ target: { tabId }, func: () => /Mac|iPhone|iPad/i.test(navigator.platform || "") })
+    .then((r) => Boolean(r?.[0]?.result))
+    .catch(() => false);
+  const findCombo = isMac ? "Meta+f" : "Control+f";
+
+  return await withDebugger(
+    tabId,
+    async (debuggee) => {
+      await cdpDispatchKey(debuggee, "Escape");
+      await new Promise((r) => setTimeout(r, 60));
+      await cdpDispatchKey(debuggee, findCombo);
+      await new Promise((r) => setTimeout(r, 130));
+
+      const focusRes = await cdpEvaluate(
+        debuggee,
+        `(() => {
+          const active = document.activeElement;
+          const isTextInput = (el) => el && el.tagName === 'INPUT' && (el.type === 'text' || !el.type || el.type === 'search');
+          let input = isTextInput(active) ? active : null;
+          if (!input) {
+            const candidates = Array.from(document.querySelectorAll('input')).filter((el) => {
+              const r = el.getBoundingClientRect();
+              if (r.width === 0 || r.height === 0) return false;
+              const aria = (el.getAttribute('aria-label') || el.getAttribute('placeholder') || '').toLowerCase();
+              return aria.includes('find') || Boolean(el.closest('[role="dialog"], .docs-findinput-container, .waffle-find-bar'));
+            });
+            input = candidates[candidates.length - 1] || null;
+          }
+          if (!input) return { found: false };
+          input.focus();
+          input.select?.();
+          return { found: true };
+        })()`
+      );
+      if (!focusRes?.result?.value?.found) {
+        await cdpDispatchKey(debuggee, "Escape");
+        return { ok: false, error: "Google Sheets Find bar input not found." };
+      }
+
+      await chrome.debugger.sendCommand(debuggee, "Input.insertText", { text: query });
+      await new Promise((r) => setTimeout(r, 190));
+
+      const countRes = await cdpEvaluate(
+        debuggee,
+        `(() => {
+          const nodes = Array.from(document.querySelectorAll('span, div')).filter((el) => {
+            if (el.children.length > 0) return false;
+            const r = el.getBoundingClientRect();
+            if (r.width === 0 || r.height === 0) return false;
+            const t = (el.textContent || '').trim();
+            return /^\\d+\\s+of\\s+\\d+$/i.test(t);
+          });
+          return nodes.length ? (nodes[nodes.length - 1].textContent || '').trim() : '';
+        })()`
+      );
+      const parsedCount = parseSheetsFindCounter(countRes?.result?.value || "");
+      if (parsedCount.notFound) {
+        await cdpDispatchKey(debuggee, "Escape");
+        return { ok: false, notFound: true, matchCount: 0 };
+      }
+      if (parsedCount.ambiguous) {
+        await cdpDispatchKey(debuggee, "Escape");
+        return { ok: false, ambiguous: true, matchCount: parsedCount.total };
+      }
+
+      await cdpDispatchKey(debuggee, "Enter");
+      await new Promise((r) => setTimeout(r, 110));
+      await cdpDispatchKey(debuggee, "Escape");
+      await new Promise((r) => setTimeout(r, 60));
+
+      const boxRes = await cdpEvaluate(
+        debuggee,
+        `(() => {
+          const b = document.querySelector('#t-name-box, input[aria-label="Name box"]');
+          return b ? String(b.value || '').trim() : '';
+        })()`
+      );
+      const cellInfo = parseCellRefToRowCol(boxRes?.result?.value || "");
+      if (!cellInfo) {
+        return { ok: false, error: "Could not read active cell reference after Ctrl+F jump." };
+      }
+      return { ok: true, ...cellInfo, matchCount: parsedCount.parsed ? parsedCount.total : 1 };
+    },
+    { bringToFront: true }
+  );
+}
+
+async function readHeaderRowLive(tabId, tab) {
+  try {
+    const cfg = await getConfig();
+    if (!cfg.enableCdp || !chrome.debugger) {
+      return { ok: false, error: "CDP Assist is disabled; cannot read live headers." };
+    }
+    await focusTabForActivation(tab);
+    const isMac = await chrome.scripting
+      .executeScript({ target: { tabId }, func: () => /Mac|iPhone|iPad/i.test(navigator.platform || "") })
+      .then((r) => Boolean(r?.[0]?.result))
+      .catch(() => false);
+    const mod = isMac ? "Meta" : "Control";
+
+    const tsv = await withDebugger(tabId, async (debuggee) => {
+      const nav = await navigateNameBox(debuggee, mod, "A1:Z1");
+      if (!nav.ok) return null;
+      await cdpDispatchKey(debuggee, `${mod}+c`);
+      await new Promise((r) => setTimeout(r, 120));
+      const [clipRead] = await chrome.scripting.executeScript({
+        target: { tabId },
+        func: async () => {
+          try {
+            return await navigator.clipboard.readText();
+          } catch {
+            return null;
+          }
+        },
+      });
+      return clipRead?.result ?? null;
+    });
+    if (typeof tsv === "string" && tsv.trim().length > 0) {
+      const firstLine = tsv.replace(/\r\n/g, "\n").split("\n")[0] || "";
+      const headers = firstLine.replace(/\r$/, "").split("\t").map((c) => c.trim());
+      while (headers.length > 0 && headers[headers.length - 1] === "") headers.pop();
+      if (headers.length > 0) {
+        return { ok: true, headers };
+      }
+    }
+  } catch (err) {
+    return { ok: false, error: err?.message || "Failed to read live Row 1 headers." };
+  }
+  return { ok: false, error: "Row 1 headers appear empty or clipboard access was denied." };
+}
+
+async function handleWorkspaceFindReplace(args = {}) {
+  const findText = String(args.find_text || "");
+  const replaceText = String(args.replace_text ?? "");
+  const replaceAll = Boolean(args.replace_all);
+  const range = args.range ? String(args.range).trim() : "";
+  if (!findText) {
+    return { success: false, error_code: "ERR_PERMISSION_DENIED", error_message: "find_text is required." };
+  }
+  const tabId = await resolveActiveNormalTabId();
+  if (typeof tabId !== "number") {
+    return { success: false, error_code: "ERR_TAB_NOT_FOUND", error_message: "No active tab." };
+  }
+  const tab = await chrome.tabs.get(tabId);
+  const tabUrl = String(tab.url || "");
+  const isSheets = tabUrl.includes("docs.google.com/spreadsheets");
+  const matchEntireCell =
+    args.match_entire_cell !== undefined ? Boolean(args.match_entire_cell) : isSheets;
+  const matchCase = Boolean(args.match_case);
+
+  if (range) {
+    const vr = validateCellRef(range);
+    if (!vr.ok) {
+      return { success: false, error_code: "ERR_PERMISSION_DENIED", error_message: vr.error };
+    }
+  }
+
+  await focusTabForActivation(tab);
+
+  const isMac = await chrome.scripting
+    .executeScript({ target: { tabId }, func: () => /Mac|iPhone|iPad/i.test(navigator.platform || "") })
+    .then((r) => Boolean(r?.[0]?.result))
+    .catch(() => false);
+  const mod = isMac ? "Meta" : "Control";
+  const combo = isMac ? "Meta+Shift+h" : "Control+h";
+
+  return await withDebugger(
+    tabId,
+    async (debuggee) => {
+      await cdpDispatchKey(debuggee, "Escape");
+      await new Promise((r) => setTimeout(r, 60));
+
+      if (isSheets && range) {
+        const nav = await navigateNameBox(debuggee, mod, range);
+        if (!nav.ok) {
+          return {
+            success: false,
+            error_code: "ERR_CELL_JUMP_FAILED",
+            error_message: `Could not select range '${range}' before Find & Replace.`,
+          };
+        }
+      }
+
+      await cdpDispatchKey(debuggee, combo);
+      await new Promise((r) => setTimeout(r, 260));
+      const execRes = await cdpEvaluate(
+        debuggee,
+        `(() => {
+          const dialogs = Array.from(document.querySelectorAll('[role="dialog"], .docs-findinput-container'));
+          const dialog = dialogs.find((d) => {
+            const r = d.getBoundingClientRect();
+            return r.width > 0 && r.height > 0 && d.querySelectorAll('input[type="text"], input:not([type])').length >= 2;
+          }) || dialogs[0];
+          if (!dialog) return { ok: false, error: 'Find & Replace dialog did not open.' };
+          const inputs = Array.from(dialog.querySelectorAll('input[type="text"], input:not([type])'));
+          if (inputs.length < 2) return { ok: false, error: 'Find & Replace inputs not found.' };
+          const setVal = (el, v) => {
+            el.focus();
+            const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+            if (setter) setter.call(el, v);
+            else el.value = v;
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+          };
+          setVal(inputs[0], ${JSON.stringify(findText)});
+          setVal(inputs[1], ${JSON.stringify(replaceText)});
+
+          const setCheckbox = (labelNeedle, desired) => {
+            const boxes = Array.from(dialog.querySelectorAll('input[type="checkbox"], [role="checkbox"]'));
+            for (const box of boxes) {
+              const container = box.closest('label, tr, div') || box.parentElement;
+              const txt = ((container?.textContent || '') + ' ' + (box.getAttribute('aria-label') || '')).toLowerCase();
+              if (txt.includes(labelNeedle)) {
+                const checked = box.type === 'checkbox'
+                  ? Boolean(box.checked)
+                  : box.getAttribute('aria-checked') === 'true';
+                if (checked !== desired) box.click();
+                break;
+              }
+            }
+          };
+          if (${isSheets ? "true" : "false"}) {
+            setCheckbox('match entire cell', ${matchEntireCell ? "true" : "false"});
+            setCheckbox('match case', ${matchCase ? "true" : "false"});
+          }
+
+          const buttons = Array.from(dialog.querySelectorAll('button, [role="button"]'));
+          const wantLabel = ${replaceAll ? "'replace all'" : "'replace'"};
+          const btn = buttons.find((b) => (b.textContent || '').trim().toLowerCase() === wantLabel);
+          if (!btn) return { ok: false, error: 'Replace button not found.' };
+          btn.click();
+
+          const doneBtn = buttons.find((b) => (b.textContent || '').trim().toLowerCase() === 'done');
+          if (doneBtn) setTimeout(() => doneBtn.click(), 120);
+          return { ok: true };
+        })()`
+      );
+      await new Promise((r) => setTimeout(r, 200));
+      await cdpDispatchKey(debuggee, "Escape");
+      const val = execRes?.result?.value;
+      if (!val?.ok) {
+        return {
+          success: false,
+          error_code: "ERR_ELEMENT_NOT_INTERACTABLE",
+          error_message: val?.error || "Find & Replace failed.",
+        };
+      }
+      if (isSheets) {
+        invalidateSheetCache(tabId);
+      }
+      return {
+        success: true,
+        ok: true,
+        status: "ok",
+        app: isSheets ? "sheets" : "docs_or_slides",
+        findText,
+        replaceText,
+        replaceAll,
+        matchEntireCell,
+        matchCase,
+        ...(range ? { range } : {}),
+      };
+    },
+    { bringToFront: true }
+  );
+}
+
+let currentResponseMode = "quiet";
 
 const skillRunner = new SkillRunner({ registry: skillRegistry, policy: policyEngine });
 const toolRegistry = new ToolRegistry({
@@ -1530,6 +3901,14 @@ const toolRegistry = new ToolRegistry({
   onEnterSleep: () => {
     stopVoiceListening({ sleep: true }).catch(() => {});
   },
+  onComplexTask: (args) => handleComplexTask(args),
+  onWriteCode: (args) => handleWriteCode(args),
+  onReadCodeLines: (args) => handleReadCodeLines(args),
+  onEditCodeLines: (args) => handleEditCodeLines(args),
+  onSheetsWriteData: (args) => handleSheetsWriteData(args),
+  onWorkspaceFindReplace: (args) => handleWorkspaceFindReplace(args),
+  onCancelActiveTask: (args) => cancelActiveTask(args?.reason || "voice_veto"),
+  getResponseMode: () => currentResponseMode,
 });
 skillRunner.setDispatcher(toolRegistry);
 
@@ -1692,8 +4071,39 @@ const PAGE_TOOLS_NEEDING_SNAPSHOT = new Set([
   "type_text",
 ]);
 
+const RETRY_GUARDED_TOOLS = new Set([
+  "sheets_write_data",
+  "delegate_complex_task",
+  "edit_code_lines",
+  "workspace_find_replace",
+]);
+
 async function executeTool(name, args = {}) {
   await ensureInitialized();
+
+  // Hard retry circuit-breaker: scoped by (toolName, mode, target) with recovery bypass.
+  const bypassRetry = isRetryRecoveryBypass(name, args);
+  const retrySig =
+    RETRY_GUARDED_TOOLS.has(name) && !bypassRetry
+      ? buildRetrySignature(name, args)
+      : null;
+  if (retrySig) {
+    const check = retryGuard.check(retrySig);
+    if (check.blocked) {
+      await hideOverlayEverywhere();
+      return {
+        success: false,
+        ok: false,
+        status: "error",
+        stopRetrying: true,
+        attempts: check.attempts,
+        error: check.lastError,
+        error_message: check.lastError,
+        next_step: "Tell the user what failed and stop retrying.",
+        voiceMode: "speak",
+      };
+    }
+  }
 
   // On-demand fallback: if GraphManager RAM has no snapshot for the target tab yet,
   // refresh it right before running page-level tools.
@@ -1709,14 +4119,39 @@ async function executeTool(name, args = {}) {
     }
   }
 
-  const isUiTool = !["get_tab_count", "get_all_tabs", "get_active_tab", "stop_listening", "enter_sleep"].includes(name);
+  const isUiTool = ![
+    "get_tab_count",
+    "get_all_tabs",
+    "get_active_tab",
+    "stop_listening",
+    "enter_sleep",
+    "cancel_active_task",
+  ].includes(name);
   if (isUiTool) {
     await syncToolOverlay(true, formatOverlayLabel(name, args));
   }
   try {
-    return await toolRegistry.dispatch(name, args);
+    const res = await toolRegistry.dispatch(name, args);
+    if (retrySig) {
+      if (res?.success === false || res?.ok === false || res?.status === "error") {
+        // Preflight rejections stop immediately on attempt 1 without locking recovery calls.
+        if (res?.stopRetrying && PREFLIGHT_ERROR_TYPES.has(res?.errorType)) {
+          return { ...res, stopRetrying: true, voiceMode: "speak" };
+        }
+        const guard = retryGuard.recordFailure(retrySig, res?.error_message || res?.error || `${name} failed.`);
+        if (guard.stopRetrying) {
+          return { ...res, ...guard, voiceMode: "speak" };
+        }
+      } else if (res?.status !== "started") {
+        retryGuard.recordSuccess(retrySig);
+      }
+    } else if (name === "sheets_write_data" && (res?.success === true || res?.ok === true)) {
+      retryGuard.reset();
+    }
+    return res;
   } finally {
-    if (isUiTool && voiceState.state !== "idle") {
+    // Keep the "Solving with..." pill visible while a background Flash-Lite job is running.
+    if (isUiTool && voiceState.state !== "idle" && !activeJob) {
       await syncToolOverlay(false, "Idle");
     }
   }
@@ -1766,6 +4201,7 @@ chrome.runtime.onStartup.addListener(async () => {
 
 chrome.tabs.onActivated.addListener((activeInfo) => {
   if (typeof activeInfo?.tabId === "number") {
+    detachAllDebuggers({ exceptTabId: activeInfo.tabId }).catch(() => {});
     syncObservedTab({ targetTabId: activeInfo.tabId }).catch(() => {});
   }
   scheduleContextSync();
@@ -1793,15 +4229,22 @@ chrome.commands?.onCommand?.addListener(async (command) => {
     return;
   }
   if (command === "toggle-mute") {
-    const activeStates = new Set(["listening", "connecting", "reconnecting"]);
+    const activeStates = new Set(["listening", "connecting", "reconnecting", "sleeping"]);
     if (activeStates.has(voiceState.state)) {
       await toggleVoiceMute();
     }
+    return;
+  }
+  if (command === "cancel-task") {
+    await cancelActiveTask("shortcut_alt_shift_x");
   }
 });
 
 chrome.storage?.onChanged?.addListener((changes, areaName) => {
   if (areaName !== "local") return;
+  if (changes.responseMode) {
+    currentResponseMode = changes.responseMode.newValue === "normal" ? "normal" : "quiet";
+  }
   if (changes.geminiApiKey) {
     const nextKey = String(changes.geminiApiKey.newValue || "").trim();
     if (nextKey && voiceState.state === "error") {
@@ -1859,8 +4302,30 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message?.type === "GET_VOICE_STATE") {
-    sendResponse({ ...voiceState });
-    return false;
+    (async () => {
+      if (voiceState.state === "idle" && (await hasOffscreenDocument())) {
+        try {
+          const live = await chrome.runtime.sendMessage({
+            target: "offscreen",
+            type: "OFFSCREEN_GET_STATE",
+          });
+          if (live && live.state && live.state !== "idle") {
+            voiceState = {
+              state: live.state,
+              muted: Boolean(live.muted),
+              model: live.model ?? voiceState.model,
+              error: live.error ?? null,
+              reason: "offscreen_sync",
+            };
+            await updateVoiceBadge();
+          }
+        } catch {
+          // Ignore transient offscreen query failure.
+        }
+      }
+      sendResponse({ ...voiceState });
+    })().catch(() => sendResponse({ ...voiceState }));
+    return true;
   }
 
   if (message?.type === "START_LISTENING") {
@@ -1885,6 +4350,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message?.type === "OFFSCREEN_KEEPALIVE") {
+    const aliveStates = new Set(["listening", "sleeping", "connecting", "reconnecting"]);
+    if (message.state && aliveStates.has(message.state)) {
+      const nextMuted = typeof message.muted === "boolean" ? message.muted : voiceState.muted;
+      if (voiceState.state !== message.state || voiceState.muted !== nextMuted) {
+        voiceState = {
+          ...voiceState,
+          state: message.state,
+          muted: nextMuted,
+          reason: "keepalive_sync",
+        };
+        updateVoiceBadge();
+      }
+    }
     sendResponse({ ok: true });
     return false;
   }
@@ -1900,12 +4378,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     updateVoiceBadge();
     syncObservedTab().catch(() => {});
     if (
+      voiceState.muted ||
       voiceState.state === "idle" ||
       voiceState.state === "standby" ||
       voiceState.state === "error" ||
       voiceState.state === "sleeping"
     ) {
       hideOverlayEverywhere().catch(() => {});
+      detachAllDebuggers().catch(() => {});
     }
     sendResponse({ ok: true });
     return false;
@@ -1933,6 +4413,161 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           .catch(() => {});
       }
       sendResponse({ ok: true, voiceResponseEnabled: enabled });
+    })().catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+    return true;
+  }
+
+  if (message?.type === "GET_LAST_WORKER_RESULT") {
+    sendResponse({ result: lastWorkerResult });
+    return false;
+  }
+
+  if (message?.type === "CLEAR_LAST_WORKER_RESULT") {
+    lastWorkerResult = null;
+    sendResponse({ ok: true });
+    return false;
+  }
+
+  if (message?.type === "GET_ACTIVE_JOB") {
+    sendResponse({
+      job: activeJob
+        ? { id: activeJob.id, label: activeJob.label, model: activeJob.model, startedAt: activeJob.startedAt }
+        : null,
+    });
+    return false;
+  }
+
+  if (message?.type === "CANCEL_ACTIVE_TASK") {
+    cancelActiveTask(message.reason || "ui_cancel")
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+    return true;
+  }
+
+  if (message?.type === "INSERT_LAST_WORKER_RESULT") {
+    (async () => {
+      if (!lastWorkerResult?.output) {
+        sendResponse({ ok: false, error: "No saved output to insert." });
+        return;
+      }
+      const tabId = await resolveActiveNormalTabId();
+      if (typeof tabId !== "number") {
+        sendResponse({ ok: false, error: "No active tab." });
+        return;
+      }
+      const tab = await chrome.tabs.get(tabId);
+      const url = String(tab?.url || "");
+      if (url.includes("docs.google.com/spreadsheets")) {
+        let cell = String(message.targetCell || lastWorkerResult.targetCell || "").trim();
+        if (!cell) {
+          const [boxRes] = await chrome.scripting
+            .executeScript({
+              target: { tabId },
+              func: () => {
+                const el = document.querySelector('#t-name-box, input[aria-label="Name box"]');
+                return el ? String(el.value || "").trim() : "";
+              },
+            })
+            .catch(() => []);
+          cell = boxRes?.result || "A1";
+        }
+        const sheetRes = await handleSheetsWriteData({
+          cell,
+          data: lastWorkerResult.output,
+          format: "tsv",
+        });
+        sendResponse(
+          sheetRes.success
+            ? { ok: true, cell: sheetRes.verifiedCell || cell }
+            : { ok: false, error: sheetRes.error_message || "Sheet paste failed." }
+        );
+        return;
+      }
+      const injectRes = await injectCodeIntoTab(tabId, {
+        code: lastWorkerResult.output,
+        replace: true,
+      });
+      sendResponse(
+        injectRes.ok
+          ? { ok: true, method: injectRes.method }
+          : { ok: false, error: injectRes.reason || "No editor focused." }
+      );
+    })().catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+    return true;
+  }
+
+  if (message?.type === "SET_RESPONSE_MODE") {
+    const nextMode = message.mode === "normal" ? "normal" : "quiet";
+    (async () => {
+      currentResponseMode = nextMode;
+      const cfg = await saveConfig({ responseMode: nextMode });
+      if (await hasOffscreenDocument()) {
+        await chrome.runtime
+          .sendMessage({
+            target: "offscreen",
+            type: "OFFSCREEN_UPDATE_CONFIG",
+            config: { responseMode: cfg.responseMode },
+          })
+          .catch(() => {});
+      }
+      sendResponse({ ok: true, responseMode: cfg.responseMode });
+    })().catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+    return true;
+  }
+
+  if (message?.type === "SET_ALLOW_INTERRUPTION") {
+    const enabled = Boolean(message.enabled);
+    (async () => {
+      const cfg = await saveConfig({ allowInterruption: enabled });
+      if (await hasOffscreenDocument()) {
+        await chrome.runtime
+          .sendMessage({
+            target: "offscreen",
+            type: "OFFSCREEN_UPDATE_CONFIG",
+            config: { allowInterruption: Boolean(cfg.allowInterruption) },
+          })
+          .catch(() => {});
+      }
+      sendResponse({ ok: true, allowInterruption: Boolean(cfg.allowInterruption) });
+    })().catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+    return true;
+  }
+
+  if (message?.type === "SET_VOICE_SETTINGS") {
+    const raw = message.settings || message;
+    const patch = {};
+    if (typeof raw.voiceLockEnabled === "boolean") patch.voiceLockEnabled = raw.voiceLockEnabled;
+    if (typeof raw.voiceLockStrictness === "string") patch.voiceLockStrictness = raw.voiceLockStrictness;
+    if (Object.prototype.hasOwnProperty.call(raw, "voiceProfile")) {
+      patch.voiceProfile = raw.voiceProfile && typeof raw.voiceProfile === "object" ? raw.voiceProfile : null;
+    }
+    (async () => {
+      const cfg = await saveConfig(patch);
+      const forwardConfig = {};
+      if (Object.prototype.hasOwnProperty.call(patch, "voiceLockEnabled")) {
+        forwardConfig.voiceLockEnabled = Boolean(cfg.voiceLockEnabled);
+      }
+      if (Object.prototype.hasOwnProperty.call(patch, "voiceLockStrictness")) {
+        forwardConfig.voiceLockStrictness = cfg.voiceLockStrictness;
+      }
+      if (Object.prototype.hasOwnProperty.call(patch, "voiceProfile")) {
+        forwardConfig.voiceProfile = cfg.voiceProfile;
+      }
+      if (Object.keys(forwardConfig).length > 0 && (await hasOffscreenDocument())) {
+        await chrome.runtime
+          .sendMessage({
+            target: "offscreen",
+            type: "OFFSCREEN_UPDATE_CONFIG",
+            config: forwardConfig,
+          })
+          .catch(() => {});
+      }
+      sendResponse({
+        ok: true,
+        voiceLockEnabled: Boolean(cfg.voiceLockEnabled),
+        voiceLockStrictness: cfg.voiceLockStrictness,
+        voiceProfile: cfg.voiceProfile,
+      });
     })().catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
     return true;
   }

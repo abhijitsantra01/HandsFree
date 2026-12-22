@@ -239,11 +239,18 @@ test("PolicyEngine enforces Tier-3 confirmation and ToolRegistry handles confirm
   assert.equal(reused.error_code, "ERR_PERMISSION_DENIED");
 });
 
-test("ToolRegistry exports all 28 Gemini Live declarations and dispatches tools", async () => {
+test("ToolRegistry exports all 35 Gemini Live declarations and dispatches tools", async () => {
   const decls = buildFunctionDeclarations("BLOCKING");
-  assert.equal(decls.length, 28);
+  assert.equal(decls.length, 35);
   const names = new Set(decls.map((d) => d.name));
-  assert.equal(names.size, 28);
+  assert.equal(names.size, 35);
+  assert.ok(names.has("cancel_active_task"));
+  assert.ok(names.has("delegate_complex_task"));
+  assert.ok(names.has("write_code"));
+  assert.ok(names.has("read_code_lines"));
+  assert.ok(names.has("edit_code_lines"));
+  assert.ok(names.has("sheets_write_data"));
+  assert.ok(names.has("workspace_find_replace"));
   for (const d of decls) {
     assert.equal(typeof d.name, "string");
     assert.equal(typeof d.description, "string");

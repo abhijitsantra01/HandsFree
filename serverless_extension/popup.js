@@ -10,14 +10,21 @@ const confirmYesBtn = document.getElementById("confirm-yes-btn");
 const confirmNoBtn = document.getElementById("confirm-no-btn");
 const voiceToggleBtn = document.getElementById("voice-toggle-btn");
 const muteBtn = document.getElementById("mute-btn");
+const activeJobRowEl = document.getElementById("active-job-row");
+const stopJobBtn = document.getElementById("stop-job-btn");
 const errorLineEl = document.getElementById("error-line");
+const quietModeToggle = document.getElementById("quiet-mode-toggle");
 const voiceResponseToggle = document.getElementById("voice-response-toggle");
-const overlayToggle = document.getElementById("overlay-toggle");
-const cdpToggle = document.getElementById("cdp-toggle");
+const voiceLockToggle = document.getElementById("voice-lock-toggle");
+const trainVoiceLink = document.getElementById("train-voice-link");
 const openSetupLink = document.getElementById("open-setup-link");
+const workerBannerEl = document.getElementById("worker-result-banner");
+const workerCopyBtn = document.getElementById("worker-copy-btn");
+const workerClearBtn = document.getElementById("worker-clear-btn");
 
 let currentVoiceState = "idle";
 let pendingConfirmationId = null;
+let lastWorkerOutput = "";
 
 function isVoiceActive(state) {
   return (
@@ -33,9 +40,10 @@ async function refreshAll() {
     const cfg = await getConfig();
     const missingSetup = !String(cfg.geminiApiKey || "").trim() || !cfg.micGranted;
     setupBannerEl.classList.toggle("hidden", !missingSetup);
+    quietModeToggle.checked = cfg.responseMode !== "normal";
     voiceResponseToggle.checked = cfg.voiceResponseEnabled !== false;
-    overlayToggle.checked = Boolean(cfg.showOverlay);
-    cdpToggle.checked = Boolean(cfg.enableCdp);
+    voiceLockToggle.checked = Boolean(cfg.voiceLockEnabled);
+    trainVoiceLink.classList.toggle("hidden", Boolean(cfg.voiceProfile));
   } catch {
     // Ignore storage read errors.
   }
@@ -45,13 +53,15 @@ async function refreshAll() {
     if (vs) {
       currentVoiceState = vs.state || "idle";
       const badgeKey =
-        vs.muted && currentVoiceState === "listening" ? "muted" : currentVoiceState;
+        vs.muted && (currentVoiceState === "listening" || currentVoiceState === "sleeping")
+          ? "muted"
+          : currentVoiceState;
       statusBadgeEl.textContent = badgeKey.toUpperCase();
       statusBadgeEl.className = `badge ${badgeKey}`;
 
       standbyBannerEl.classList.toggle("hidden", currentVoiceState !== "standby");
       voiceToggleBtn.textContent = isVoiceActive(currentVoiceState)
-        ? "Stop Listening"
+        ? "Stop"
         : "Start Listening";
       muteBtn.textContent = vs.muted ? "Unmute" : "Mute";
       muteBtn.disabled = !isVoiceActive(currentVoiceState);
@@ -81,6 +91,31 @@ async function refreshAll() {
   } catch {
     confirmCardEl.classList.add("hidden");
   }
+
+  try {
+    const jobRes = await chrome.runtime.sendMessage({ type: "GET_ACTIVE_JOB" });
+    if (jobRes?.job?.id) {
+      stopJobBtn.textContent = `Stop Active Task`;
+      activeJobRowEl.classList.remove("hidden");
+    } else {
+      activeJobRowEl.classList.add("hidden");
+    }
+  } catch {
+    activeJobRowEl.classList.add("hidden");
+  }
+
+  try {
+    const wr = await chrome.runtime.sendMessage({ type: "GET_LAST_WORKER_RESULT" });
+    if (wr?.result?.output) {
+      lastWorkerOutput = String(wr.result.output);
+      workerBannerEl.classList.remove("hidden");
+    } else {
+      lastWorkerOutput = "";
+      workerBannerEl.classList.add("hidden");
+    }
+  } catch {
+    workerBannerEl.classList.add("hidden");
+  }
 }
 
 function openSetup() {
@@ -99,19 +134,32 @@ muteBtn.addEventListener("click", async () => {
   await refreshAll();
 });
 
+stopJobBtn.addEventListener("click", async () => {
+  await chrome.runtime.sendMessage({ type: "CANCEL_ACTIVE_TASK", reason: "popup_stop_button" });
+  await refreshAll();
+});
+
+quietModeToggle.addEventListener("change", async () => {
+  const mode = quietModeToggle.checked ? "quiet" : "normal";
+  await chrome.runtime.sendMessage({ type: "SET_RESPONSE_MODE", mode });
+});
+
 voiceResponseToggle.addEventListener("change", async () => {
   const enabled = voiceResponseToggle.checked;
   await chrome.runtime.sendMessage({ type: "SET_VOICE_RESPONSE_ENABLED", enabled });
 });
 
-overlayToggle.addEventListener("change", async () => {
-  const enabled = overlayToggle.checked;
-  await chrome.runtime.sendMessage({ type: "SET_SHOW_OVERLAY", enabled });
+voiceLockToggle.addEventListener("change", async () => {
+  await chrome.runtime.sendMessage({
+    type: "SET_VOICE_SETTINGS",
+    settings: { voiceLockEnabled: voiceLockToggle.checked },
+  });
 });
 
-cdpToggle.addEventListener("change", async () => {
-  const enabled = cdpToggle.checked;
-  await chrome.runtime.sendMessage({ type: "SET_CDP_ENABLED", enabled });
+trainVoiceLink.addEventListener("click", (event) => {
+  event.preventDefault();
+  event.stopPropagation();
+  openSetup();
 });
 
 confirmYesBtn.addEventListener("click", async () => {
@@ -136,6 +184,25 @@ confirmNoBtn.addEventListener("click", async () => {
 
 bannerSetupBtn.addEventListener("click", openSetup);
 openSetupLink.addEventListener("click", openSetup);
+
+workerCopyBtn.addEventListener("click", async () => {
+  if (!lastWorkerOutput) return;
+  try {
+    await navigator.clipboard.writeText(lastWorkerOutput);
+    workerCopyBtn.textContent = "Copied!";
+  } catch {
+    workerCopyBtn.textContent = "Failed";
+  }
+  setTimeout(() => {
+    workerCopyBtn.textContent = "Copy";
+  }, 1500);
+});
+
+workerClearBtn.addEventListener("click", async () => {
+  await chrome.runtime.sendMessage({ type: "CLEAR_LAST_WORKER_RESULT" });
+  lastWorkerOutput = "";
+  workerBannerEl.classList.add("hidden");
+});
 
 chrome.runtime.onMessage.addListener((message) => {
   if (message?.type === "OFFSCREEN_STATUS") {

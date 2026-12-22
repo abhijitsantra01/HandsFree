@@ -3,6 +3,8 @@
  * Single source of truth for chrome.storage.local settings.
  */
 
+export const ALLOWED_VOICE_LOCK_STRICTNESS = Object.freeze(["relaxed", "balanced", "strict"]);
+
 export const DEFAULT_CONFIG = Object.freeze({
   geminiApiKey: "",
   primaryModel: "models/gemini-4-live",
@@ -12,10 +14,23 @@ export const DEFAULT_CONFIG = Object.freeze({
   enableCdp: true,
   showOverlay: true,
   voiceResponseEnabled: true,
+  responseMode: "quiet",
+  allowInterruption: true,
   sleepTimeoutSec: 15,
+  voiceLockEnabled: false,
+  voiceLockStrictness: "balanced",
+  voiceProfile: null,
+  workerPrimaryModel: "gemini-3.5-flash-lite",
+  workerFallbackModel: "gemini-3.1-flash-lite",
+  workerThinkingLevel: "MEDIUM",
   languageCode: "en-US",
   voiceName: "",
 });
+
+export function normalizeVoiceLockStrictness(value) {
+  const s = String(value || "").toLowerCase();
+  return ALLOWED_VOICE_LOCK_STRICTNESS.includes(s) ? s : DEFAULT_CONFIG.voiceLockStrictness;
+}
 
 export function clampSleepTimeoutSec(value) {
   const n = Number(value);
@@ -35,6 +50,10 @@ export async function getConfig() {
     ...stored,
   };
   merged.sleepTimeoutSec = clampSleepTimeoutSec(merged.sleepTimeoutSec);
+  merged.voiceLockEnabled = Boolean(merged.voiceLockEnabled);
+  merged.voiceLockStrictness = normalizeVoiceLockStrictness(merged.voiceLockStrictness);
+  merged.voiceProfile =
+    merged.voiceProfile && typeof merged.voiceProfile === "object" ? merged.voiceProfile : null;
   return merged;
 }
 
@@ -42,7 +61,13 @@ export async function saveConfig(patch = {}) {
   const next = {};
   for (const key of CONFIG_KEYS) {
     if (Object.prototype.hasOwnProperty.call(patch, key)) {
-      next[key] = patch[key];
+      if (key === "voiceLockStrictness") {
+        next[key] = normalizeVoiceLockStrictness(patch[key]);
+      } else if (key === "voiceLockEnabled") {
+        next[key] = Boolean(patch[key]);
+      } else {
+        next[key] = patch[key];
+      }
     }
   }
   if (typeof chrome !== "undefined" && chrome.storage?.local && Object.keys(next).length > 0) {

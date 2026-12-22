@@ -25,7 +25,10 @@ class PcmCaptureProcessor extends AudioWorkletProcessor {
     let pos = this._cursor;
     while (pos < channel.length) {
       const idx = Math.floor(pos);
-      const sample = Math.max(-1, Math.min(1, channel[idx]));
+      const frac = pos - idx;
+      const a = channel[idx] ?? 0;
+      const b = channel[Math.min(channel.length - 1, idx + 1)] ?? a;
+      const sample = Math.max(-1, Math.min(1, a + (b - a) * frac));
       this._sampleBuffer[this._bufferOffset] =
         sample < 0 ? Math.round(sample * 0x8000) : Math.round(sample * 0x7fff);
       this._bufferOffset += 1;

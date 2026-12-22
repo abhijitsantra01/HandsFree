@@ -267,6 +267,28 @@ export const SILENT_TIER_TOOLS = new Set([
   "navigate_history",
 ]);
 
+export const QUIET_SILENT_ACTION_TOOLS = new Set([
+  "create_new_tab",
+  "navigate_to_url",
+  "navigate_history",
+  "switch_tab",
+  "scroll_page",
+  "control_media",
+  "click_element",
+  "type_text",
+  "press_key",
+  "act_on_ax_node",
+  "click_at",
+  "hover_at",
+  "type_focused",
+  "refresh_page_state",
+  "edit_code_lines",
+  "workspace_find_replace",
+  "cancel_active_task",
+  "stop_listening",
+  "enter_sleep",
+]);
+
 export const SILENT_SKILL_PREFIXES = ["yt_", "universal_", "univ_"];
 
 export const SPEAK_TIER_TOOLS = new Set([
@@ -280,24 +302,45 @@ export const SPEAK_TIER_TOOLS = new Set([
   "inspect_ax_tree",
   "capture_viewport",
   "confirm_action",
+  "delegate_complex_task",
+  "write_code",
+  "read_code_lines",
+]);
+
+const WARNING_ERROR_TYPES = new Set([
+  "collision_warning",
+  "shape_mismatch",
+  "duplicate_detected",
+  "ambiguous_row",
+  "column_mismatch",
 ]);
 
 /**
  * Determine the voice-response tier for a completed tool call:
- * - "silent": routine micro-actions that succeeded cleanly (zero spoken reply).
- * - "brief": substantive navigation/search/form tasks (1-3 words max).
- * - "speak": reads/vision/errors/confirmations/guidance.
+ * - "silent": execute with zero spoken reply (in "quiet" mode, all routine successful actions).
+ * - "brief": substantive navigation/search/form tasks in "normal" mode (1-3 words max).
+ * - "speak": reads/vision/inspect/errors/warnings/confirmations/guidance.
  */
-export function classifyVoiceMode(tool, args = {}, result = {}) {
+export function classifyVoiceMode(tool, args = {}, result = {}, responseMode = "quiet") {
   if (!result || typeof result !== "object") return "speak";
   if (
     result.requiresConfirmation ||
     result.status === "confirmation_required" ||
     result.status === "error" ||
     result.success === false ||
-    result.error_code
+    result.ok === false ||
+    result.error_code ||
+    result.stopRetrying === true ||
+    result.verified === false ||
+    result.duplicateDetected === true ||
+    WARNING_ERROR_TYPES.has(result.errorType)
   ) {
     return "speak";
+  }
+  if (tool === "sheets_write_data") {
+    const mode = String(args?.mode || "write").trim().toLowerCase();
+    if (mode === "inspect") return "speak";
+    return responseMode === "normal" ? "brief" : "silent";
   }
   if (SPEAK_TIER_TOOLS.has(tool)) {
     return "speak";
@@ -310,7 +353,10 @@ export function classifyVoiceMode(tool, args = {}, result = {}) {
     if (SILENT_SKILL_PREFIXES.some((prefix) => skillId.startsWith(prefix))) {
       return "silent";
     }
-    return "brief";
+    return responseMode === "normal" ? "brief" : "silent";
+  }
+  if (responseMode === "quiet" && QUIET_SILENT_ACTION_TOOLS.has(tool)) {
+    return "silent";
   }
   return "brief";
 }

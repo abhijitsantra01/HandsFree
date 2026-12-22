@@ -21,6 +21,7 @@ import {
   MAX_RECONNECT_ATTEMPTS,
   SessionManager,
   SessionState,
+  TurnAudioHoldGate,
   classifyCloseEvent,
   computeReconnectDelay,
   computeShouldSuppressTurnAudio,
@@ -78,10 +79,17 @@ test("live_protocol builds valid setup, audio, video, toolResponse, and PCM conv
 
   assert.equal(setup.setup.model, "models/gemini-4-live");
   assert.deepEqual(setup.setup.generationConfig.responseModalities, ["AUDIO"]);
+  assert.equal(setup.setup.realtimeInputConfig.activityHandling, "START_OF_ACTIVITY_INTERRUPTS");
   assert.equal(setup.setup.generationConfig.thinkingConfig, undefined);
+
+  const noInterruptSetup = buildSetupMessage({
+    model: "models/gemini-4-live",
+    allowInterruption: false,
+  });
+  assert.equal(noInterruptSetup.setup.realtimeInputConfig.activityHandling, "NO_INTERRUPTION");
   assert.equal(setup.setup.enableAffectiveDialog, undefined);
   assert.equal(setup.setup.proactiveAudio, undefined);
-  assert.equal(setup.setup.tools[0].functionDeclarations.length, 28);
+  assert.equal(setup.setup.tools[0].functionDeclarations.length, 35);
   assert.deepEqual(setup.setup.contextWindowCompression, { slidingWindow: {} });
   assert.deepEqual(setup.setup.sessionResumption, { handle: "handle_abc" });
   assert.deepEqual(setup.setup.inputAudioTranscription, {});
@@ -119,6 +127,7 @@ test("VadGate buffers 16 pre-roll frames and gates mic during playback, 600ms ta
 
   const vad = new VadGate({
     threshold: 0.05,
+    allowInterruption: false,
     hangoverMs: 400,
     preRollFrames: PRE_ROLL_FRAMES,
     playbackTailMs: 220,
@@ -362,6 +371,52 @@ test("VadGate.processWakeFrame ignores brief clicks and wakes on sustained speec
   assert.equal(wakeEvt.frames.length, 19);
 });
 
+test("VadGate barge-in suppresses low bleed and interrupts on sustained loud speech when enabled", () => {
+  let now = 1000;
+  const bleed = new Int16Array(FRAME_SAMPLES).fill(2200); // ~0.067 RMS (above 0.05, below 0.05*2.1=0.105)
+  const loud = new Int16Array(FRAME_SAMPLES).fill(8000);  // ~0.244 RMS (well above barge-in threshold)
+
+  const vad = new VadGate({
+    threshold: 0.05,
+    allowInterruption: true,
+    bargeInMultiplier: 2.1,
+    bargeInConsecutiveFrames: 3,
+    playbackTailMs: 220,
+    timeFn: () => now,
+  });
+
+  vad.setModelSpeaking(true, now);
+  // Low speaker bleed must stay gated
+  for (let i = 0; i < 4; i += 1) {
+    now += 32;
+    const ev = vad.processFrame(bleed, now);
+    assert.equal(ev.gated, true);
+    assert.equal(ev.bargeIn, false);
+  }
+
+  // Sustained 3-frame loud speech MUST trigger bargeIn and return pre-roll + onset frames
+  assert.equal(vad.processFrame(loud, (now += 32)).bargeIn, false);
+  assert.equal(vad.processFrame(loud, (now += 32)).bargeIn, false);
+  const interruptEvt = vad.processFrame(loud, (now += 32));
+  assert.equal(interruptEvt.bargeIn, true);
+  assert.equal(interruptEvt.gated, false);
+  assert.equal(interruptEvt.framesToSend.length, 7); // 4 bleed pre-roll + 3 loud onset
+  assert.equal(vad.isModelSpeaking, false);
+
+  // When disabled, loud speech stays 100% gated during playback + tail
+  vad.setAllowInterruption(false);
+  vad.setModelSpeaking(true, now);
+  for (let i = 0; i < 5; i += 1) {
+    now += 32;
+    const ev = vad.processFrame(loud, now);
+    assert.equal(ev.gated, true);
+    assert.equal(ev.bargeIn, false);
+  }
+  vad.setModelSpeaking(false, now);
+  assert.equal(vad.processFrame(loud, now + 150).gated, true);
+  assert.equal(vad.processFrame(loud, now + 225).gated, false);
+});
+
 test("computeReconnectDelay applies exponential backoff and caps at 5 attempts", () => {
   assert.deepEqual(BACKOFF_DELAYS_MS, [1000, 2000, 4000, 8000, 15000]);
   assert.equal(MAX_RECONNECT_ATTEMPTS, 5);
@@ -372,4 +427,37 @@ test("computeReconnectDelay applies exponential backoff and caps at 5 attempts",
   assert.equal(computeReconnectDelay(4), 15000);
   assert.equal(computeReconnectDelay(5), null);
   assert.equal(computeReconnectDelay(99), null);
+});
+
+test("TurnAudioHoldGate drops pre-tool fillers, tiny low-energy blips, and releases real speech intact", () => {
+  const gate = new TurnAudioHoldGate({ holdMs: 180, minRms: 0.012 });
+
+  // 1. Pre-tool filler (< 180 ms) dropped completely when toolCall arrives
+  assert.equal(gate.pushChunk({ payload: "c1", durationMs: 80, rms: 0.05 }).action, "hold");
+  assert.equal(gate.pushChunk({ payload: "c2", durationMs: 60, rms: 0.04 }).action, "hold");
+  assert.equal(gate.onToolCall().droppedCount, 2);
+  assert.equal(gate.pushChunk({ payload: "c3", durationMs: 100, rms: 0.06 }).action, "drop");
+
+  // 2. Tiny micro-blip (< 180 ms at turnComplete) dropped silently
+  gate.reset();
+  assert.equal(gate.pushChunk({ payload: "pop", durationMs: 90, rms: 0.02 }).action, "hold");
+  assert.equal(gate.onTurnComplete().action, "drop_blip");
+
+  // 3. Low-RMS breath/noise held up to turnComplete dropped silently
+  gate.reset();
+  assert.equal(gate.pushChunk({ payload: "hum", durationMs: 120, rms: 0.005 }).action, "hold");
+  assert.equal(gate.onTurnComplete().action, "drop_blip");
+
+  // 4. Real speech (>= 180 ms) released smoothly in order, subsequent chunks play live
+  gate.reset();
+  assert.equal(gate.pushChunk({ payload: "a", durationMs: 100, rms: 0.04 }).action, "hold");
+  const rel = gate.pushChunk({ payload: "b", durationMs: 100, rms: 0.05 });
+  assert.equal(rel.action, "release");
+  assert.deepEqual(
+    rel.chunks.map((c) => c.payload),
+    ["a", "b"]
+  );
+  const live = gate.pushChunk({ payload: "c", durationMs: 50, rms: 0.05 });
+  assert.equal(live.action, "play");
+  assert.equal(live.chunks[0].payload, "c");
 });

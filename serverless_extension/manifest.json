@@ -16,6 +16,7 @@
     "activeTab",
     "scripting",
     "webNavigation",
+    "clipboardWrite",
     "debugger"
   ],
   "host_permissions": [
@@ -61,6 +62,12 @@
         "default": "Alt+Shift+M"
       },
       "description": "Mute or unmute microphone while listening"
+    },
+    "cancel-task": {
+      "suggested_key": {
+        "default": "Alt+Shift+X"
+      },
+      "description": "Stop active task or Flash-Lite model"
     }
   },
   "web_accessible_resources": [

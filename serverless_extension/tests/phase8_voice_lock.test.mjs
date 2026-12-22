@@ -1,0 +1,828 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import test from "node:test";
+
+import {
+  DEFAULT_CONFIG,
+  normalizeVoiceLockStrictness,
+} from "../core/config.js";
+import {
+  SAMPLE_RATE,
+  STRICTNESS_THRESHOLDS,
+  enrollVoiceProfile,
+  getStrictnessThreshold,
+  verifyUtterance,
+} from "../voice/speaker_verifier.js";
+import { FRAME_SAMPLES, PreLlmVoiceLockGate, VadGate, WakeStandbyGate } from "../voice/vad_gate.js";
+import {
+  SessionState,
+  TurnAudioHoldGate,
+  computeShouldSuppressTurnAudio,
+  resolveWsCloseAction,
+} from "../voice/session_manager.js";
+import { buildFunctionDeclarations } from "../voice/tool_registry.js";
+import {
+  DEBUGGER_DETACH_STANDARD_MS,
+  DEBUGGER_DETACH_WORKSPACE_MS,
+  getDebuggerDetachGraceMs,
+  isWorkspaceUrl,
+} from "../core/workspace_tools.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const EXT_ROOT = path.resolve(__dirname, "..");
+
+// Deterministic PRNG (Mulberry32) so tests are 100% reproducible
+function makeRng(seed) {
+  let t = seed >>> 0;
+  return () => {
+    t += 0x6d2b79f5;
+    let x = Math.imul(t ^ (t >>> 15), 1 | t);
+    x ^= x + Math.imul(x ^ (x >>> 7), 61 | x);
+    return ((x ^ (x >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function makeWhiteNoise(durationSec, amplitude = 0.08, seed = 42) {
+  const rng = makeRng(seed);
+  const len = Math.floor(durationSec * SAMPLE_RATE);
+  const out = new Float32Array(len);
+  for (let i = 0; i < len; i += 1) {
+    out[i] = (rng() * 2 - 1) * amplitude;
+  }
+  return out;
+}
+
+function makeClickImpulse(durationSec = 0.5) {
+  const len = Math.floor(durationSec * SAMPLE_RATE);
+  const out = new Float32Array(len);
+  // Short sharp keyboard clicks (< 3 ms each)
+  for (const pos of [400, 3200, 5800]) {
+    for (let i = 0; i < 16 && pos + i < len; i += 1) {
+      out[pos + i] = (i % 2 === 0 ? 1 : -1) * 0.6 * Math.exp(-i / 4);
+    }
+  }
+  return out;
+}
+
+/**
+ * Generates a harmonic voice-like signal with Lorentzian formant shaping
+ * around the given formant frequencies (in Hz).
+ */
+function makeSyntheticVoice({
+  f0Hz,
+  formants,
+  durationSec = 1.6,
+  amplitude = 0.25,
+  vibratoHz = 0,
+  bandwidth = 120,
+} = {}) {
+  const len = Math.floor(durationSec * SAMPLE_RATE);
+  const out = new Float32Array(len);
+  let phase = 0;
+  const maxHarmonic = Math.floor(3600 / f0Hz);
+  const gains = [];
+  for (let h = 1; h <= maxHarmonic; h += 1) {
+    const freq = h * f0Hz;
+    let g = 0;
+    for (const fm of formants) {
+      const df = (freq - fm) / bandwidth;
+      g += 1 / (1 + df * df);
+    }
+    // Slight natural glottal tilt
+    gains.push(g / Math.sqrt(h));
+  }
+
+  for (let i = 0; i < len; i += 1) {
+    const t = i / SAMPLE_RATE;
+    const f = f0Hz + (vibratoHz > 0 ? Math.sin(2 * Math.PI * 3.5 * t) * vibratoHz : 0);
+    phase += (2 * Math.PI * f) / SAMPLE_RATE;
+    let s = 0;
+    for (let h = 1; h <= maxHarmonic; h += 1) {
+      s += gains[h - 1] * Math.sin(h * phase);
+    }
+    out[i] = s;
+  }
+
+  // Normalize peak to target amplitude
+  let peak = 0;
+  for (let i = 0; i < len; i += 1) {
+    const a = Math.abs(out[i]);
+    if (a > peak) peak = a;
+  }
+  const scale = peak > 0 ? amplitude / peak : 1;
+  for (let i = 0; i < len; i += 1) out[i] *= scale;
+  return out;
+}
+
+function floatToInt16Frames(floatPcm, frameSize = FRAME_SAMPLES) {
+  const frames = [];
+  for (let start = 0; start + frameSize <= floatPcm.length; start += frameSize) {
+    const f = new Int16Array(frameSize);
+    for (let i = 0; i < frameSize; i += 1) {
+      const s = Math.max(-1, Math.min(1, floatPcm[start + i]));
+      f[i] = s < 0 ? Math.round(s * 0x8000) : Math.round(s * 0x7fff);
+    }
+    frames.push(f);
+  }
+  return frames;
+}
+
+test("DEFAULT_CONFIG removes voiceAutoWake and disables voiceLockEnabled by default", () => {
+  assert.equal("voiceAutoWake" in DEFAULT_CONFIG, false);
+  assert.equal(DEFAULT_CONFIG.voiceLockEnabled, false);
+  assert.equal(DEFAULT_CONFIG.voiceLockStrictness, "balanced");
+  assert.equal(DEFAULT_CONFIG.voiceProfile, null);
+  assert.equal(normalizeVoiceLockStrictness("STRICT"), "strict");
+  assert.equal(normalizeVoiceLockStrictness("invalid"), "balanced");
+});
+
+test("strictness thresholds increase monotonically (relaxed < balanced < strict)", () => {
+  const relaxed = getStrictnessThreshold("relaxed");
+  const balanced = getStrictnessThreshold("balanced");
+  const strict = getStrictnessThreshold("strict");
+  assert.equal(relaxed, 65);
+  assert.equal(balanced, 76);
+  assert.equal(strict, 84);
+  assert.equal(relaxed, STRICTNESS_THRESHOLDS.relaxed);
+  assert.equal(balanced, STRICTNESS_THRESHOLDS.balanced);
+  assert.equal(strict, STRICTNESS_THRESHOLDS.strict);
+  assert.ok(relaxed < balanced);
+  assert.ok(balanced < strict);
+});
+
+test("pitch-mismatch cap prevents strongly different-pitched speaker from passing balanced/strict on MFCC alone", () => {
+  const quietRoom = scaleToRms(makeWhiteNoise(2.0, 1.0, 31), 0.0015);
+  const voiceA = makeSyntheticVoice({ f0Hz: 130, formants: [500, 1500, 2500], durationSec: 1.5, vibratoHz: 2 });
+  const enrolled = enrollVoiceProfile({
+    noisePcm: quietRoom,
+    speechSamples: [voiceA],
+    sampleRate: SAMPLE_RATE,
+  });
+  assert.equal(enrolled.ok, true);
+
+  // Same formant envelope as Voice A (very high MFCC similarity) but nearly an octave higher pitch (260 Hz)
+  const pitchedUp = makeSyntheticVoice({ f0Hz: 260, formants: [500, 1500, 2500], durationSec: 0.8, vibratoHz: 2 });
+  const resBalanced = verifyUtterance(pitchedUp, enrolled.voiceProfile, { strictness: "balanced" });
+  assert.ok(resBalanced.voicedFrames >= 4);
+  assert.ok(resBalanced.f0Score < 25, `Expected f0Score < 25, got ${resBalanced.f0Score}`);
+  assert.ok(resBalanced.score <= 68, `Expected pitch-mismatch cap <= 68, got ${resBalanced.score}`);
+  assert.equal(resBalanced.accepted, false);
+});
+
+test("enrollment and speaker verification accept Voice A and reject noise, clicks, and Voice B", () => {
+  const quietRoom = makeWhiteNoise(2.0, 0.004, 1);
+
+  const voiceAPhrases = [
+    makeSyntheticVoice({ f0Hz: 130, formants: [500, 1500, 2500], durationSec: 1.5, vibratoHz: 4 }),
+    makeSyntheticVoice({ f0Hz: 128, formants: [510, 1480, 2520], durationSec: 1.5, vibratoHz: 3 }),
+    makeSyntheticVoice({ f0Hz: 133, formants: [490, 1520, 2480], durationSec: 1.5, vibratoHz: 5 }),
+  ];
+
+  const enrolled = enrollVoiceProfile({
+    noisePcm: quietRoom,
+    speechSamples: voiceAPhrases,
+    sampleRate: SAMPLE_RATE,
+  });
+
+  assert.equal(enrolled.ok, true, enrolled.error);
+  const profile = enrolled.voiceProfile;
+  assert.equal(profile.version, 1);
+  assert.equal(profile.mfccMean.length, 12);
+  assert.equal(profile.mfccStd.length, 12);
+  assert.equal(profile.voicedFrameCount >= 12, true);
+  assert.ok(profile.noiseFloorRms > 0);
+  assert.ok(profile.recommendedRmsThreshold > 0);
+
+  // Voiceprint stays compact (~1 KB JSON)
+  const jsonBytes = JSON.stringify(profile).length;
+  assert.ok(jsonBytes < 2500, `Expected compact voiceProfile (<2.5 KB), got ${jsonBytes} bytes`);
+
+  // White noise must fail with non_speech_noise
+  const noiseRes = verifyUtterance(makeWhiteNoise(0.8, 0.12, 99), profile, { strictness: "relaxed" });
+  assert.equal(noiseRes.accepted, false);
+  assert.equal(noiseRes.reason, "non_speech_noise");
+
+  // Short keyboard click impulses must fail with non_speech_noise
+  const clickRes = verifyUtterance(makeClickImpulse(0.6), profile, { strictness: "relaxed" });
+  assert.equal(clickRes.accepted, false);
+  assert.equal(clickRes.reason, "non_speech_noise");
+
+  // Same Voice A (even at a quieter volume to prove C0 loudness invariance!)
+  const voiceATest = makeSyntheticVoice({
+    f0Hz: 131,
+    formants: [500, 1500, 2500],
+    durationSec: 0.48,
+    amplitude: 0.12,
+    vibratoHz: 3,
+  });
+  const acceptRes = verifyUtterance(voiceATest, profile, { strictness: "balanced" });
+  assert.equal(acceptRes.accepted, true, `Expected Voice A accepted, got ${JSON.stringify(acceptRes)}`);
+  assert.ok(acceptRes.score >= 74, `Expected strong match score for Voice A, got ${acceptRes.score}`);
+
+  // Different Voice B (245 Hz fundamental + shifted formants 750/2100/3100 Hz)
+  const voiceBTest = makeSyntheticVoice({
+    f0Hz: 245,
+    formants: [750, 2100, 3100],
+    durationSec: 0.48,
+    amplitude: 0.25,
+    vibratoHz: 3,
+  });
+  const rejectBalanced = verifyUtterance(voiceBTest, profile, { strictness: "balanced" });
+  const rejectStrict = verifyUtterance(voiceBTest, profile, { strictness: "strict" });
+  assert.equal(rejectBalanced.accepted, false, `Expected Voice B rejected (balanced), got ${JSON.stringify(rejectBalanced)}`);
+  assert.equal(rejectStrict.accepted, false, `Expected Voice B rejected (strict), got ${JSON.stringify(rejectStrict)}`);
+  assert.ok(rejectBalanced.score < acceptRes.score);
+});
+
+function scaleToRms(samples, targetRms) {
+  let sumSq = 0;
+  for (let i = 0; i < samples.length; i += 1) sumSq += samples[i] * samples[i];
+  const currentRms = Math.sqrt(sumSq / Math.max(1, samples.length));
+  const scale = currentRms > 0 ? targetRms / currentRms : 0;
+  const out = new Float32Array(samples.length);
+  for (let i = 0; i < samples.length; i += 1) out[i] = samples[i] * scale;
+  return out;
+}
+
+function makeLowHum(durationSec = 0.8, freqHz = 60, rms = 0.008) {
+  const len = Math.floor(durationSec * SAMPLE_RATE);
+  const out = new Float32Array(len);
+  for (let i = 0; i < len; i += 1) {
+    out[i] = Math.sin((2 * Math.PI * freqHz * i) / SAMPLE_RATE);
+  }
+  return scaleToRms(out, rms);
+}
+
+test("real-mic low-gain enrollment (0.007 RMS speech, 0.0015 RMS room noise) succeeds and stays discriminative", () => {
+  const quietRoom = scaleToRms(makeWhiteNoise(2.0, 1.0, 17), 0.0015);
+  const lowGainVoiceA = [
+    scaleToRms(makeSyntheticVoice({ f0Hz: 130, formants: [500, 1500, 2500], durationSec: 1.5, vibratoHz: 4 }), 0.007),
+    scaleToRms(makeSyntheticVoice({ f0Hz: 128, formants: [510, 1480, 2520], durationSec: 1.5, vibratoHz: 3 }), 0.007),
+    scaleToRms(makeSyntheticVoice({ f0Hz: 133, formants: [490, 1520, 2480], durationSec: 1.5, vibratoHz: 5 }), 0.007),
+  ];
+
+  const enrolled = enrollVoiceProfile({
+    noisePcm: quietRoom,
+    speechSamples: lowGainVoiceA,
+    sampleRate: SAMPLE_RATE,
+  });
+  assert.equal(enrolled.ok, true, enrolled.error);
+  const profile = enrolled.voiceProfile;
+  assert.ok(profile.voicedFrameCount >= 12);
+  assert.ok(profile.recommendedRmsThreshold < 0.015, `Expected adaptive threshold < 0.015, got ${profile.recommendedRmsThreshold}`);
+
+  // Short (~400 ms) low-gain (0.005 RMS) utterance from Voice A is accepted with diagnostics
+  const shortVoiceA = scaleToRms(
+    makeSyntheticVoice({ f0Hz: 131, formants: [500, 1500, 2500], durationSec: 0.4, vibratoHz: 3 }),
+    0.005
+  );
+  const resA = verifyUtterance(shortVoiceA, profile, { strictness: "balanced" });
+  assert.equal(resA.accepted, true, `Expected short low-gain Voice A accepted, got ${JSON.stringify(resA)}`);
+  assert.ok(resA.voicedFrames >= 2);
+  assert.ok(resA.peakRms > 0.004);
+
+  // White noise, steady low-level 60 Hz hum, & keyboard clicks still rejected
+  const noiseRes = verifyUtterance(scaleToRms(makeWhiteNoise(0.8, 1.0, 99), 0.08), profile, { strictness: "relaxed" });
+  assert.equal(noiseRes.accepted, false);
+
+  const humRes = verifyUtterance(makeLowHum(0.8, 60, 0.008), profile, { strictness: "relaxed" });
+  assert.equal(humRes.accepted, false);
+
+  const clickRes = verifyUtterance(makeClickImpulse(0.6), profile, { strictness: "relaxed" });
+  assert.equal(clickRes.accepted, false);
+
+  // Different low-gain Voice B rejected under both balanced and strict
+  const testB = scaleToRms(
+    makeSyntheticVoice({ f0Hz: 245, formants: [750, 2100, 3100], durationSec: 0.6, vibratoHz: 3 }),
+    0.007
+  );
+  const resBBalanced = verifyUtterance(testB, profile, { strictness: "balanced" });
+  const resBStrict = verifyUtterance(testB, profile, { strictness: "strict" });
+  assert.equal(resBBalanced.accepted, false, `Expected low-gain Voice B rejected (balanced), got ${JSON.stringify(resBBalanced)}`);
+  assert.equal(resBStrict.accepted, false, `Expected low-gain Voice B rejected (strict), got ${JSON.stringify(resBStrict)}`);
+});
+
+test("enrollment returns clear diagnostic errors for silent mic and non-speech audio", () => {
+  const silent = new Float32Array(16000);
+  const silentRes = enrollVoiceProfile({
+    noisePcm: silent,
+    speechSamples: [silent],
+    sampleRate: SAMPLE_RATE,
+  });
+  assert.equal(silentRes.ok, false);
+  assert.ok(silentRes.error.includes("Microphone audio is silent"));
+
+  const noiseOnly = makeWhiteNoise(1.5, 0.08, 123);
+  const noiseRes = enrollVoiceProfile({
+    noisePcm: makeWhiteNoise(1.5, 0.003, 5),
+    speechSamples: [noiseOnly],
+    sampleRate: SAMPLE_RATE,
+  });
+  assert.equal(noiseRes.ok, false);
+  assert.ok(noiseRes.error.includes("voiced="));
+  assert.ok(noiseRes.error.includes("peakRms="));
+  assert.ok(noiseRes.error.includes("noiseFloor="));
+});
+
+test("PreLlmVoiceLockGate forwards 0 frames on reject and all buffered frames in order on accept", () => {
+  const quietRoom = makeWhiteNoise(2.0, 0.004, 7);
+  const voiceA = makeSyntheticVoice({ f0Hz: 130, formants: [500, 1500, 2500], durationSec: 2.0, vibratoHz: 3 });
+  const { voiceProfile } = enrollVoiceProfile({
+    noisePcm: quietRoom,
+    speechSamples: [voiceA],
+    sampleRate: SAMPLE_RATE,
+  });
+
+  // 1. Voice B rejected -> 0 frames sent to WebSocket sender
+  const wsRejected = [];
+  const gateReject = new PreLlmVoiceLockGate({
+    enabled: true,
+    strictness: "balanced",
+    voiceProfile,
+  });
+  const preRollB = floatToInt16Frames(makeWhiteNoise(0.16, 0.004, 3));
+  const framesB = floatToInt16Frames(
+    makeSyntheticVoice({ f0Hz: 245, formants: [750, 2100, 3100], durationSec: 0.64, amplitude: 0.25 })
+  );
+  let sawReject = false;
+  for (let i = 0; i < framesB.length; i += 1) {
+    const out = gateReject.process(framesB[i], {
+      gated: false,
+      bargeIn: false,
+      isSpeech: true,
+      speechStarted: i === 0,
+      speechEnded: false,
+      preRollFrames: i === 0 ? preRollB : [],
+    });
+    if (out.action === "reject") sawReject = true;
+    wsRejected.push(...out.framesToSend);
+  }
+  assert.equal(sawReject, true);
+  assert.equal(wsRejected.length, 0, "Rejected voice must send 0 frames to WebSocket");
+
+  // 2. Voice A accepted -> ALL pre-roll + onset + trailing frames forwarded in exact order
+  const wsAccepted = [];
+  const gateAccept = new PreLlmVoiceLockGate({
+    enabled: true,
+    strictness: "balanced",
+    voiceProfile,
+  });
+  const preRollA = floatToInt16Frames(makeWhiteNoise(0.128, 0.004, 5)); // 4 pre-roll frames
+  const framesA = floatToInt16Frames(
+    makeSyntheticVoice({ f0Hz: 130, formants: [500, 1500, 2500], durationSec: 0.64, amplitude: 0.22 })
+  );
+  let sawFlush = false;
+  for (let i = 0; i < framesA.length; i += 1) {
+    const out = gateAccept.process(framesA[i], {
+      gated: false,
+      bargeIn: false,
+      isSpeech: true,
+      speechStarted: i === 0,
+      speechEnded: i === framesA.length - 1,
+      preRollFrames: i === 0 ? preRollA : [],
+    });
+    if (out.action === "flush_accept") sawFlush = true;
+    wsAccepted.push(...out.framesToSend);
+  }
+  assert.equal(sawFlush, true);
+  const expectedOrder = [...preRollA, ...framesA];
+  assert.equal(wsAccepted.length, expectedOrder.length);
+  for (let i = 0; i < expectedOrder.length; i += 1) {
+    assert.strictEqual(wsAccepted[i], expectedOrder[i], `Frame ${i} out of order`);
+  }
+});
+
+test("WakeStandbyGate blocks noise/other-voice wakes and preserves buffered frames on verified wake", () => {
+  const quietRoom = scaleToRms(makeWhiteNoise(2.0, 1.0, 11), 0.0015);
+  const voiceA = makeSyntheticVoice({ f0Hz: 130, formants: [500, 1500, 2500], durationSec: 2.0, vibratoHz: 3 });
+  const { voiceProfile } = enrollVoiceProfile({
+    noisePcm: quietRoom,
+    speechSamples: [voiceA],
+    sampleRate: SAMPLE_RATE,
+  });
+
+  // 1. Other voice (Voice B) in SLEEPING standby -> rejected, zero wake/reconnect, zero buffered frames
+  const vadB = new VadGate({ threshold: 0.015 });
+  const lockB = new PreLlmVoiceLockGate({ enabled: true, strictness: "balanced", voiceProfile });
+  const standbyB = new WakeStandbyGate({ vadGate: vadB, voiceLockGate: lockB });
+
+  const noiseFrames = floatToInt16Frames(makeWhiteNoise(0.25, 0.08, 22));
+  for (const f of noiseFrames) {
+    const out = standbyB.process(f);
+    assert.notEqual(out.action, "wake", "White noise must never wake standby");
+    assert.equal(out.bufferedFrames.length, 0);
+  }
+
+  const framesB = floatToInt16Frames(
+    makeSyntheticVoice({ f0Hz: 245, formants: [750, 2100, 3100], durationSec: 0.8, amplitude: 0.25 })
+  );
+  let sawReject = false;
+  for (const f of framesB) {
+    const out = standbyB.process(f);
+    assert.notEqual(out.action, "wake", "Unrecognized Voice B must never wake standby");
+    assert.equal(out.bufferedFrames.length, 0);
+    if (out.action === "reject") sawReject = true;
+  }
+  assert.equal(sawReject, true);
+
+  // 2. Enrolled Voice A in SLEEPING standby -> wakes with pre-roll + onset + hold frames in exact order
+  const vadA = new VadGate({ threshold: 0.015 });
+  const lockA = new PreLlmVoiceLockGate({ enabled: true, strictness: "balanced", voiceProfile });
+  const standbyA = new WakeStandbyGate({ vadGate: vadA, voiceLockGate: lockA });
+
+  const preRoll = floatToInt16Frames(makeWhiteNoise(0.128, 0.002, 5)); // 4 silent pre-roll frames
+  const framesA = floatToInt16Frames(
+    makeSyntheticVoice({ f0Hz: 130, formants: [500, 1500, 2500], durationSec: 0.64, amplitude: 0.22 })
+  );
+  const inputStream = [...preRoll, ...framesA];
+  let wakeOut = null;
+  let wakeEndIdx = -1;
+  for (let i = 0; i < inputStream.length; i += 1) {
+    const out = standbyA.process(inputStream[i]);
+    if (out.action === "wake") {
+      wakeOut = out;
+      wakeEndIdx = i;
+      break;
+    }
+  }
+  assert.ok(wakeOut, "Verified Voice A must wake from standby");
+  assert.equal(wakeOut.result.accepted, true);
+  assert.equal(lockA.utteranceVerified, true);
+  const expectedSlice = inputStream.slice(0, wakeEndIdx + 1);
+  assert.equal(wakeOut.bufferedFrames.length, expectedSlice.length);
+  for (let i = 0; i < expectedSlice.length; i += 1) {
+    assert.strictEqual(wakeOut.bufferedFrames[i], expectedSlice[i], `Wake frame ${i} out of order`);
+  }
+  // 3. With voiceLockEnabled=false, ANY speech (even Voice B) wakes from SLEEPING standby
+  const vadAny = new VadGate({ threshold: 0.015 });
+  const lockOff = new PreLlmVoiceLockGate({ enabled: false, strictness: "balanced", voiceProfile });
+  const standbyAny = new WakeStandbyGate({ vadGate: vadAny, voiceLockGate: lockOff });
+  let anyWake = null;
+  for (const f of framesB) {
+    const out = standbyAny.process(f);
+    if (out.action === "wake") {
+      anyWake = out;
+      break;
+    }
+  }
+  assert.ok(anyWake, "With Voice Lock OFF, any speech must wake from SLEEPING standby");
+});
+
+test("WakeStandbyGate wakes on low-gain Int16Array real-mic speech (0.0007 noise floor, 0.005 speech RMS)", () => {
+  const quietRoom = scaleToRms(makeWhiteNoise(2.0, 1.0, 55), 0.0007);
+  const lowGainVoiceA = [
+    scaleToRms(makeSyntheticVoice({ f0Hz: 130, formants: [500, 1500, 2500], durationSec: 1.5, vibratoHz: 4 }), 0.005),
+    scaleToRms(makeSyntheticVoice({ f0Hz: 128, formants: [510, 1480, 2520], durationSec: 1.5, vibratoHz: 3 }), 0.005),
+    scaleToRms(makeSyntheticVoice({ f0Hz: 133, formants: [490, 1520, 2480], durationSec: 1.5, vibratoHz: 5 }), 0.005),
+  ];
+  const enrolled = enrollVoiceProfile({
+    noisePcm: quietRoom,
+    speechSamples: lowGainVoiceA,
+    sampleRate: SAMPLE_RATE,
+  });
+  assert.equal(enrolled.ok, true, enrolled.error);
+  const profile = enrolled.voiceProfile;
+
+  const vad = new VadGate({ threshold: 0.015 });
+  vad.applyVoiceProfile(profile);
+  // Must stay far below the static 0.015 base threshold for real-mic autoGainControl:false
+  assert.ok(vad.wakeThreshold <= 0.006, `Expected low-gain wakeThreshold <= 0.006, got ${vad.wakeThreshold}`);
+
+  let sawFloat32 = false;
+  const lock = new PreLlmVoiceLockGate({ enabled: true, strictness: "balanced", voiceProfile: profile });
+  const standby = new WakeStandbyGate({
+    vadGate: vad,
+    voiceLockGate: lock,
+    verifyFn: (chunks, vp, opts) => {
+      sawFloat32 = Array.isArray(chunks) && chunks.length > 0 && chunks.every((c) => c instanceof Float32Array);
+      return verifyUtterance(chunks, vp, opts);
+    },
+  });
+
+  const preRoll = floatToInt16Frames(scaleToRms(makeWhiteNoise(0.128, 1.0, 66), 0.0007));
+  const speech = floatToInt16Frames(
+    scaleToRms(makeSyntheticVoice({ f0Hz: 131, formants: [500, 1500, 2500], durationSec: 0.8, vibratoHz: 3 }), 0.005)
+  );
+  const stream = [...preRoll, ...speech];
+  let wakeOut = null;
+  let wakeIdx = -1;
+  for (let i = 0; i < stream.length; i += 1) {
+    const out = standby.process(stream[i]);
+    if (out.action === "wake") {
+      wakeOut = out;
+      wakeIdx = i;
+      break;
+    }
+  }
+  assert.equal(sawFloat32, true, "WakeStandbyGate must pass normalized Float32Array chunks to verifyUtterance");
+  assert.ok(wakeOut, "Low-gain Int16Array speech (0.005 RMS) must wake from SLEEPING standby");
+  assert.equal(wakeOut.result.accepted, true);
+  assert.ok(wakeOut.bufferedFrames.every((f) => f instanceof Int16Array), "Buffered flush frames must remain Int16Array");
+  const expected = stream.slice(0, wakeIdx + 1);
+  assert.equal(wakeOut.bufferedFrames.length, expected.length);
+  for (let i = 0; i < expected.length; i += 1) {
+    assert.strictEqual(wakeOut.bufferedFrames[i], expected[i], `Frame ${i} out of order`);
+  }
+});
+
+test("LISTENING and SLEEPING parity: calibrated threshold, Float32 onset-only verify, full ordered flush", () => {
+  const quietRoom = scaleToRms(makeWhiteNoise(2.0, 1.0, 77), 0.0007);
+  const voiceAEnroll = [
+    scaleToRms(makeSyntheticVoice({ f0Hz: 130, formants: [500, 1500, 2500], durationSec: 1.5, vibratoHz: 4 }), 0.005),
+    scaleToRms(makeSyntheticVoice({ f0Hz: 128, formants: [510, 1480, 2520], durationSec: 1.5, vibratoHz: 3 }), 0.005),
+    scaleToRms(makeSyntheticVoice({ f0Hz: 133, formants: [490, 1520, 2480], durationSec: 1.5, vibratoHz: 5 }), 0.005),
+  ];
+  const enrolled = enrollVoiceProfile({
+    noisePcm: quietRoom,
+    speechSamples: voiceAEnroll,
+    sampleRate: SAMPLE_RATE,
+  });
+  assert.equal(enrolled.ok, true, enrolled.error);
+  const profile = enrolled.voiceProfile;
+
+  // Baseline score directly via setup.js path (contiguous Float32Array)
+  const voiceAClip = scaleToRms(
+    makeSyntheticVoice({ f0Hz: 131, formants: [500, 1500, 2500], durationSec: 0.9, vibratoHz: 3 }),
+    0.005
+  );
+  const setupRes = verifyUtterance(voiceAClip, profile, { strictness: "balanced" });
+  assert.equal(setupRes.accepted, true);
+
+  // Build realistic stream: 16 frames (512 ms) quiet pre-roll + onset speech + brief 4-frame dip + more speech
+  const preRoll = floatToInt16Frames(scaleToRms(makeWhiteNoise(0.512, 1.0, 88), 0.0007));
+  const part1 = floatToInt16Frames(voiceAClip.subarray(0, 512 * 10)); // 320 ms speech
+  const dip = floatToInt16Frames(scaleToRms(makeWhiteNoise(0.128, 1.0, 89), 0.0007)); // 128 ms silence
+  const part2 = floatToInt16Frames(voiceAClip.subarray(512 * 10, 512 * 26)); // 512 ms speech
+  const stream = [...preRoll, ...part1, ...dip, ...part2];
+
+  // 1. LISTENING path (VadGate.processFrame -> PreLlmVoiceLockGate.process)
+  let t = 0;
+  const vadListen = new VadGate({ threshold: 0.015, timeFn: () => t });
+  vadListen.applyVoiceProfile(profile);
+  // Regression check: LISTENING threshold must NOT remain clamped at static 0.015
+  assert.equal(vadListen.threshold, vadListen.wakeThreshold);
+  assert.ok(vadListen.threshold <= 0.006, `Expected LISTENING threshold <= 0.006, got ${vadListen.threshold}`);
+
+  let listenSawFloat32 = false;
+  let listenVerifyCount = 0;
+  let listenResult = null;
+  const lockListen = new PreLlmVoiceLockGate({
+    enabled: true,
+    strictness: "balanced",
+    voiceProfile: profile,
+    verifyFn: (chunks, vp, opts) => {
+      listenSawFloat32 = Array.isArray(chunks) && chunks.every((c) => c instanceof Float32Array);
+      listenVerifyCount = chunks.length;
+      listenResult = verifyUtterance(chunks, vp, opts);
+      return listenResult;
+    },
+  });
+
+  const flushedListen = [];
+  for (let i = 0; i < stream.length; i += 1) {
+    t = i * 32;
+    const vadEvt = vadListen.processFrame(stream[i], t);
+    const out = lockListen.process(stream[i], vadEvt);
+    flushedListen.push(...out.framesToSend);
+  }
+  assert.equal(listenSawFloat32, true, "PreLlmVoiceLockGate must pass Float32Array chunks");
+  assert.ok(listenResult?.accepted, `Expected LISTENING accept matching setup.js, got ${JSON.stringify(listenResult)}`);
+  assert.ok(
+    listenVerifyCount < preRoll.length + part1.length + dip.length + part2.length,
+    "PreLlmVoiceLockGate must exclude 512 ms pre-roll noise from FFT/MFCC verification"
+  );
+  assert.ok(
+    Math.abs(listenResult.score - setupRes.score) <= 10,
+    `Expected LISTENING score (${listenResult.score}) close to setup.js (${setupRes.score})`
+  );
+  // Full pre-roll + speech must still be flushed in exact order
+  assert.ok(flushedListen.length > preRoll.length + part1.length);
+  for (let i = 0; i < flushedListen.length; i += 1) {
+    assert.strictEqual(flushedListen[i], stream[i], `LISTENING flushed frame ${i} out of order`);
+  }
+
+  // 2. SLEEPING path (WakeStandbyGate.process)
+  const vadSleep = new VadGate({ threshold: 0.015 });
+  vadSleep.applyVoiceProfile(profile);
+  const lockSleep = new PreLlmVoiceLockGate({ enabled: true, strictness: "balanced", voiceProfile: profile });
+  let sleepSawFloat32 = false;
+  let sleepVerifyCount = 0;
+  let sleepWake = null;
+  const standby = new WakeStandbyGate({
+    vadGate: vadSleep,
+    voiceLockGate: lockSleep,
+    verifyFn: (chunks, vp, opts) => {
+      sleepSawFloat32 = Array.isArray(chunks) && chunks.every((c) => c instanceof Float32Array);
+      sleepVerifyCount = chunks.length;
+      return verifyUtterance(chunks, vp, opts);
+    },
+  });
+  for (let i = 0; i < stream.length; i += 1) {
+    const out = standby.process(stream[i]);
+    if (out.action === "wake") {
+      sleepWake = out;
+      break;
+    }
+  }
+  assert.equal(sleepSawFloat32, true);
+  assert.ok(sleepWake?.result?.accepted, `Expected SLEEPING wake matching setup.js`);
+  assert.ok(sleepVerifyCount < sleepWake.bufferedFrames.length, "WakeStandbyGate must exclude pre-roll from verification");
+  assert.ok(
+    Math.abs(sleepWake.result.score - setupRes.score) <= 10,
+    `Expected SLEEPING score (${sleepWake.result.score}) close to setup.js (${setupRes.score})`
+  );
+});
+
+test("VadGate.applyVoiceProfile raises minimum RMS threshold above room noise floor", () => {
+  const vad = new VadGate({ threshold: 0.015 });
+  assert.equal(vad.threshold, 0.015);
+  assert.equal(vad.wakeThreshold, 0.015);
+
+  vad.applyVoiceProfile({ recommendedRmsThreshold: 0.036 });
+  assert.equal(vad.threshold, 0.036);
+  assert.equal(vad.wakeThreshold, 0.036);
+
+  vad.applyVoiceProfile(null);
+  assert.equal(vad.threshold, 0.015);
+  assert.equal(vad.wakeThreshold, 0.015);
+});
+
+test("resolveWsCloseAction keeps SLEEPING alive and never collapses to IDLE unless explicit stop", () => {
+  // Intentional sleep close or already SLEEPING -> ignore completely
+  assert.equal(
+    resolveWsCloseAction({ code: 1000, isIntentionalSleepClose: true, currentState: SessionState.LISTENING }).action,
+    "ignore"
+  );
+  assert.equal(
+    resolveWsCloseAction({ code: 1006, isIntentionalSleepClose: false, currentState: SessionState.SLEEPING }).action,
+    "ignore"
+  );
+
+  // Unexpected 1000/1001 close -> ALWAYS SLEEPING (not IDLE)
+  const normalAuto = resolveWsCloseAction({
+    code: 1000,
+    currentState: SessionState.LISTENING,
+    muted: false,
+    manualStop: false,
+  });
+  assert.equal(normalAuto.action, "sleep");
+  assert.equal(normalAuto.sleepReason, "unexpected_ws_close");
+
+  // 1008 inactivity unmuted -> SLEEPING gemini_1008_inactivity (not IDLE)
+  const idleUnmuted = resolveWsCloseAction({
+    code: 1008,
+    reason: "inactivity timeout",
+    currentState: SessionState.LISTENING,
+    muted: false,
+    manualStop: false,
+  });
+  assert.equal(idleUnmuted.action, "sleep");
+  assert.equal(idleUnmuted.sleepReason, "gemini_1008_inactivity");
+
+  // 1008 inactivity while muted -> SLEEPING muted_standby (not IDLE)
+  const mutedIdle = resolveWsCloseAction({
+    code: 1008,
+    reason: "inactivity timeout",
+    currentState: SessionState.LISTENING,
+    muted: true,
+    manualStop: false,
+  });
+  assert.equal(mutedIdle.action, "sleep");
+  assert.equal(mutedIdle.sleepReason, "muted_standby");
+
+  // Explicit manual stop -> IDLE
+  assert.equal(
+    resolveWsCloseAction({
+      code: 1000,
+      currentState: SessionState.LISTENING,
+      muted: false,
+      manualStop: true,
+    }).action,
+    "idle"
+  );
+
+  // Auth error -> error
+  assert.equal(
+    resolveWsCloseAction({ code: 4001, reason: "Invalid API key", currentState: SessionState.CONNECTING }).action,
+    "error"
+  );
+});
+
+test("Quiet Mode drops pre-tool filler but speaks post-tool confirmation prompts (e.g. close_tab)", async () => {
+  const hold = new TurnAudioHoldGate({ holdMs: 180, minRms: 0.012 });
+
+  // 1. Pre-tool filler ("Sure, closing...") arrives and is held then dropped on toolCall
+  const filler = hold.pushChunk({ payload: { data: "filler" }, durationMs: 80, rms: 0.05 });
+  assert.equal(filler.action, "hold");
+  const toolEvt = hold.onToolCall();
+  assert.equal(toolEvt.droppedCount, 1);
+  assert.equal(hold.pushChunk({ payload: { data: "filler2" }, durationMs: 80, rms: 0.05 }).action, "drop");
+
+  // 2. close_tab returns confirmation_required -> must speak aloud even in Quiet Mode
+  const shouldSuppress = computeShouldSuppressTurnAudio([
+    {
+      status: "confirmation_required",
+      requiresConfirmation: true,
+      confirmation_id: "conf_abc123",
+      prompt: "Close tab 'YouTube'?",
+      voiceMode: "speak",
+    },
+  ]);
+  assert.equal(shouldSuppress, false);
+
+  // 3. Releasing for post-tool speech plays the confirmation prompt immediately
+  hold.releaseForPostToolSpeech();
+  const promptChunk = hold.pushChunk({ payload: { data: "confirm_prompt" }, durationMs: 120, rms: 0.06 });
+  assert.equal(promptChunk.action, "play");
+  assert.equal(promptChunk.chunks[0].payload.data, "confirm_prompt");
+
+  // 4. Subsequent silent tool call in Quiet Mode still suppresses filler and post-tool ack
+  hold.onToolCall();
+  assert.equal(
+    computeShouldSuppressTurnAudio([{ status: "ok", success: true, voiceMode: "silent" }]),
+    true
+  );
+  assert.equal(hold.pushChunk({ payload: { data: "done" }, durationMs: 120, rms: 0.05 }).action, "drop");
+
+  // 5. Verify offscreen.js clears turnHasToolCall and releases post-tool speech
+  const offscreenSrc = await readFile(path.join(EXT_ROOT, "offscreen.js"), "utf8");
+  assert.ok(offscreenSrc.includes("turnAudioHold.releaseForPostToolSpeech()"));
+  assert.ok(offscreenSrc.includes("turnHasToolCall = false;\n  if (!shouldSuppressTurnAudio)"));
+});
+
+test("CDP detach policy uses 1500 ms standard / 4000 ms Workspace and detaches on standby/mute/tab-switch", async () => {
+  assert.equal(DEBUGGER_DETACH_STANDARD_MS, 1500);
+  assert.equal(DEBUGGER_DETACH_WORKSPACE_MS, 4000);
+  assert.equal(isWorkspaceUrl("https://www.youtube.com/watch?v=123"), false);
+  assert.equal(isWorkspaceUrl("https://docs.google.com/spreadsheets/d/abc/edit"), true);
+  assert.equal(isWorkspaceUrl("https://docs.google.com/document/d/abc/edit"), true);
+  assert.equal(isWorkspaceUrl("https://docs.google.com/presentation/d/abc/edit"), true);
+  assert.equal(getDebuggerDetachGraceMs("https://www.youtube.com/watch?v=123"), 1500);
+  assert.equal(getDebuggerDetachGraceMs("https://docs.google.com/spreadsheets/d/abc/edit"), 4000);
+
+  const bgSrc = await readFile(path.join(EXT_ROOT, "background.js"), "utf8");
+  assert.ok(bgSrc.includes("dispatchDomKeyInMainWorld"));
+  assert.ok(bgSrc.includes("detachAllDebuggers({ exceptTabId: activeInfo.tabId })"));
+  assert.ok(bgSrc.includes("voiceState.muted ||"));
+  assert.ok(!bgSrc.includes("DEBUGGER_DETACH_GRACE_MS = 15000"));
+});
+
+test("extension invariants: 35 tools, debugger permission, autoGainControl off, zero inline scripts", async () => {
+  const decls = buildFunctionDeclarations("BLOCKING");
+  assert.equal(decls.length, 35, `Expected 35 tools, got ${decls.length}`);
+
+  const manifest = JSON.parse(await readFile(path.join(EXT_ROOT, "manifest.json"), "utf8"));
+  assert.ok(manifest.permissions.includes("debugger"));
+  assert.equal(manifest.optional_permissions, undefined);
+
+  const offscreenSrc = await readFile(path.join(EXT_ROOT, "offscreen.js"), "utf8");
+  assert.ok(offscreenSrc.includes("autoGainControl: false"));
+  assert.ok(!offscreenSrc.includes("autoGainControl: true"));
+  assert.ok(!offscreenSrc.includes("stopSessionForIdle"));
+  assert.ok(!offscreenSrc.includes("voiceAutoWake"));
+  assert.ok(offscreenSrc.includes("voiceLockGate"));
+  assert.ok(offscreenSrc.includes("wakeStandbyGate"));
+  assert.ok(offscreenSrc.includes("muted_standby"));
+  assert.ok(offscreenSrc.includes("SessionState.SLEEPING ||"));
+  assert.ok(offscreenSrc.includes("workletSinkGain"));
+  assert.ok(offscreenSrc.includes("mode=LISTENING sampleRate=16000"));
+  assert.ok(offscreenSrc.includes("mode=SLEEPING sampleRate=16000"));
+  assert.ok(offscreenSrc.includes("isIntentionalSleepClose = true"));
+  assert.ok(offscreenSrc.includes("[SkyDive Lifecycle]"));
+  assert.ok(offscreenSrc.includes("OFFSCREEN_GET_STATE"));
+  assert.ok(offscreenSrc.includes('type: "OFFSCREEN_KEEPALIVE",\n          state: sessionManager.state,\n          muted: sessionManager.muted'));
+
+  const bgSrc = await readFile(path.join(EXT_ROOT, "background.js"), "utf8");
+  assert.ok(bgSrc.includes("SET_VOICE_SETTINGS"));
+  assert.ok(bgSrc.includes("OFFSCREEN_GET_STATE"));
+  assert.ok(bgSrc.includes("keepalive_sync"));
+  assert.ok(!bgSrc.includes("voiceAutoWake"));
+
+  const configSrc = await readFile(path.join(EXT_ROOT, "core/config.js"), "utf8");
+  assert.ok(!configSrc.includes("voiceAutoWake"));
+  assert.ok(!configSrc.includes("voiceAutoWakeMigratedV2"));
+
+  const setupHtml = await readFile(path.join(EXT_ROOT, "setup.html"), "utf8");
+  const popupHtml = await readFile(path.join(EXT_ROOT, "popup.html"), "utf8");
+  const inlineScriptRe = /<script(?![^>]*\bsrc=)[^>]*>/i;
+  assert.equal(inlineScriptRe.test(setupHtml), false);
+  assert.equal(inlineScriptRe.test(popupHtml), false);
+
+  // Streamlined popup keeps ONLY Quiet Mode, Voice Replies & Voice Lock toggles
+  assert.ok(popupHtml.includes('id="quiet-mode-toggle"'));
+  assert.ok(popupHtml.includes('id="voice-response-toggle"'));
+  assert.ok(popupHtml.includes('id="voice-lock-toggle"'));
+  assert.ok(!popupHtml.includes('id="interruption-toggle"'));
+  assert.ok(!popupHtml.includes('id="auto-wake-toggle"'));
+  assert.ok(!popupHtml.includes('id="overlay-toggle"'));
+  assert.ok(!popupHtml.includes('id="cdp-toggle"'));
+
+  // All moved settings live in setup.html (Voice Auto-Wake removed — always-on standby)
+  assert.ok(setupHtml.includes('id="voice-response-enabled"'));
+  assert.ok(setupHtml.includes('id="allow-interruption"'));
+  assert.ok(!setupHtml.includes('id="voice-auto-wake"'));
+  assert.ok(setupHtml.includes('id="show-overlay"'));
+  assert.ok(setupHtml.includes('id="cdp-btn"'));
+});

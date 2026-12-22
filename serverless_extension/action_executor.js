@@ -341,31 +341,99 @@
     });
   }
 
+  function findScrollableContainer(direction, targetHint = "auto") {
+    const hint = String(targetHint || "auto").toLowerCase();
+    const isHorizontal = direction === "left" || direction === "right";
+    if (hint === "page") return null;
+
+    const isScrollable = (el) => {
+      if (!el || el === document.body || el === document.documentElement) return false;
+      const rect = el.getBoundingClientRect();
+      if (rect.width < 120 || rect.height < 120) return false;
+      const style = getComputedStyle(el);
+      const ov = isHorizontal ? style.overflowX : style.overflowY;
+      if (!/(auto|scroll|overlay)/i.test(ov)) return false;
+      return isHorizontal
+        ? el.scrollWidth > el.clientWidth + 8
+        : el.scrollHeight > el.clientHeight + 8;
+    };
+
+    if (hint === "active" || hint === "auto") {
+      let cur = document.activeElement;
+      while (cur && cur !== document.body && cur !== document.documentElement) {
+        if (isScrollable(cur)) {
+          if (hint === "active") return cur;
+          break;
+        }
+        cur = cur.parentElement;
+      }
+      if (hint === "active" && cur && isScrollable(cur)) return cur;
+    }
+
+    const vw = window.innerWidth || 1280;
+    const candidates = [];
+    const nodes = document.querySelectorAll("main, [role='main'], [role='region'], aside, nav, div, section");
+    for (const el of nodes) {
+      if (!isScrollable(el)) continue;
+      const r = el.getBoundingClientRect();
+      const area = r.width * r.height;
+      const centerX = r.left + r.width / 2;
+      const isSide = r.width < vw * 0.42 && (centerX < vw * 0.35 || centerX > vw * 0.65);
+
+      if (hint === "sidebar" && !isSide) continue;
+      if (hint === "main" && isSide) continue;
+
+      let score = area;
+      if (el.tagName === "MAIN" || el.getAttribute("role") === "main") score *= 1.3;
+      if (hint === "sidebar" && isSide) score *= 1.5;
+      candidates.push({ el, score });
+    }
+
+    if (candidates.length === 0) return null;
+    candidates.sort((a, b) => b.score - a.score);
+    return candidates[0].el;
+  }
+
   function scrollPage(params) {
     const direction = (params?.direction || "down").toLowerCase();
-    const amount = Number.isFinite(params?.amount) ? Number(params.amount) : 500;
+    const amount = Number.isFinite(params?.amount) ? Math.abs(Number(params.amount)) : 500;
+    const target = String(params?.target || "auto").toLowerCase();
+
+    const container = findScrollableContainer(direction, target);
+    const scroller = container || document.scrollingElement || document.documentElement;
+    const beforeTop = scroller.scrollTop;
+    const beforeLeft = scroller.scrollLeft;
 
     if (direction === "top") {
-      window.scrollTo({ top: 0, behavior: "smooth" });
+      container ? (container.scrollTop = 0) : window.scrollTo({ top: 0, behavior: "instant" });
     } else if (direction === "bottom") {
-      window.scrollTo({
-        top: document.documentElement?.scrollHeight || document.body?.scrollHeight || 0,
-        behavior: "smooth",
-      });
+      const max = container
+        ? container.scrollHeight
+        : document.documentElement?.scrollHeight || document.body?.scrollHeight || 0;
+      container ? (container.scrollTop = max) : window.scrollTo({ top: max, behavior: "instant" });
     } else if (direction === "up") {
-      window.scrollBy({ top: -amount, behavior: "smooth" });
+      container ? (container.scrollTop -= amount) : window.scrollBy({ top: -amount, behavior: "instant" });
     } else if (direction === "left") {
-      window.scrollBy({ left: -amount, behavior: "smooth" });
+      container ? (container.scrollLeft -= amount) : window.scrollBy({ left: -amount, behavior: "instant" });
     } else if (direction === "right") {
-      window.scrollBy({ left: amount, behavior: "smooth" });
+      container ? (container.scrollLeft += amount) : window.scrollBy({ left: amount, behavior: "instant" });
     } else {
-      window.scrollBy({ top: amount, behavior: "smooth" });
+      container ? (container.scrollTop += amount) : window.scrollBy({ top: amount, behavior: "instant" });
     }
+
+    const afterTop = scroller.scrollTop;
+    const afterLeft = scroller.scrollLeft;
+    const moved = afterTop !== beforeTop || afterLeft !== beforeLeft;
 
     return makeResponse(true, null, null, {
       direction,
-      scroll_x: Math.round(window.scrollX),
-      scroll_y: Math.round(window.scrollY),
+      target,
+      container_type: container ? container.tagName.toLowerCase() : "window",
+      moved,
+      before_top: Math.round(beforeTop),
+      after_top: Math.round(afterTop),
+      scroll_x: Math.round(afterLeft),
+      scroll_y: Math.round(afterTop),
     });
   }
 

@@ -430,12 +430,12 @@ export class PageTools {
     });
   }
 
-  async scroll_page({ direction = "down", amount = 500, tab_id = null } = {}) {
+  async scroll_page({ direction = "down", amount = 500, target = "auto", tab_id = null } = {}) {
     const { tabId, error } = this._resolveTargetTab(tab_id);
     if (error) return error;
 
     const decision = this.policy.authorize("scroll_page", {
-      targetKey: `scroll:${tabId}:${direction}`,
+      targetKey: `scroll:${tabId}:${direction}:${target}`,
     });
     if (!decision.allowed) return this.policy.toToolDict(decision);
 
@@ -443,6 +443,7 @@ export class PageTools {
       tab_id: tabId,
       direction,
       amount,
+      target,
     });
   }
 

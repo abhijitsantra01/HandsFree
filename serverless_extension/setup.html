@@ -45,14 +45,114 @@
         background: var(--card);
         border: 1px solid var(--border);
         border-radius: 12px;
-        padding: 18px 20px;
-        margin-bottom: 16px;
+        padding: 20px 22px 22px;
+        margin-bottom: 18px;
       }
       .card-header {
         display: flex;
         align-items: center;
         justify-content: space-between;
-        margin-bottom: 12px;
+        gap: 12px;
+        margin-bottom: 14px;
+      }
+      .sub-divider {
+        border: 0;
+        border-top: 1px solid rgba(255, 255, 255, 0.08);
+        margin: 18px 0 14px;
+      }
+      .sub-title {
+        font-size: 12.5px;
+        font-weight: 650;
+        letter-spacing: 0.03em;
+        text-transform: uppercase;
+        color: var(--muted);
+        margin: 0 0 10px;
+      }
+      .behavior-list {
+        margin-top: 12px;
+        border: 1px solid rgba(255, 255, 255, 0.07);
+        border-radius: 10px;
+        background: #0e121a;
+        padding: 2px 14px;
+      }
+      .behavior-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 16px;
+        padding: 11px 0;
+        margin: 0;
+        cursor: pointer;
+        user-select: none;
+      }
+      .behavior-row + .behavior-row {
+        border-top: 1px solid rgba(255, 255, 255, 0.06);
+      }
+      .behavior-copy {
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+        min-width: 0;
+      }
+      .behavior-label {
+        font-size: 13.5px;
+        font-weight: 550;
+        color: var(--text);
+      }
+      .behavior-desc {
+        font-size: 12px;
+        color: var(--muted);
+        line-height: 1.35;
+      }
+      .switch {
+        position: relative;
+        display: inline-block;
+        width: 40px;
+        height: 22px;
+        flex-shrink: 0;
+      }
+      .switch input {
+        opacity: 0;
+        width: 0;
+        height: 0;
+        position: absolute;
+      }
+      .slider {
+        position: absolute;
+        inset: 0;
+        background: #2b3345;
+        border: 1px solid #394359;
+        border-radius: 999px;
+        transition: background 0.18s ease, border-color 0.18s ease;
+      }
+      .slider::before {
+        content: "";
+        position: absolute;
+        width: 16px;
+        height: 16px;
+        left: 2px;
+        top: 2px;
+        border-radius: 50%;
+        background: #cbd5e1;
+        transition: transform 0.18s ease, background 0.18s ease;
+      }
+      .switch input:checked + .slider {
+        background: var(--accent);
+        border-color: var(--accent);
+      }
+      .switch input:checked + .slider::before {
+        transform: translateX(18px);
+        background: #ffffff;
+      }
+      .switch input:focus-visible + .slider {
+        box-shadow: 0 0 0 2px rgba(124, 92, 255, 0.45);
+      }
+      .card-footer-hint {
+        font-size: 12px;
+        color: var(--muted);
+        margin: 12px 0 0;
+        padding-bottom: 2px;
+        line-height: 1.5;
       }
       h2 {
         margin: 0;
@@ -92,8 +192,9 @@
       .grid2 {
         display: grid;
         grid-template-columns: 1fr 1fr;
-        gap: 10px;
+        gap: 12px;
       }
+      .grid2 > div { min-width: 0; }
       button {
         padding: 9px 14px;
         border-radius: 8px;
@@ -111,7 +212,7 @@
       button.primary:hover { background: var(--accent-hover); }
       button:disabled { opacity: 0.6; cursor: default; }
       .actions {
-        margin-top: 14px;
+        margin-top: 20px;
         display: flex;
         gap: 10px;
         align-items: center;
@@ -123,6 +224,77 @@
       a { color: #a792ff; text-decoration: none; }
       a:hover { text-decoration: underline; }
       .hint { font-size: 12px; color: var(--muted); margin-top: 8px; }
+      .toggle-line {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        margin: 10px 0 4px;
+        cursor: pointer;
+        color: var(--text);
+        font-size: 13.5px;
+      }
+      .toggle-line input[type="checkbox"] {
+        width: auto;
+        accent-color: var(--accent);
+        cursor: pointer;
+      }
+      .trainer-box {
+        margin-top: 12px;
+        padding: 12px 14px;
+        border-radius: 10px;
+        border: 1px solid var(--border);
+        background: #0e121a;
+      }
+      .trainer-step {
+        font-size: 12px;
+        color: var(--muted);
+        margin-bottom: 4px;
+      }
+      .trainer-prompt {
+        font-size: 14px;
+        font-weight: 600;
+        color: var(--text);
+        margin-bottom: 10px;
+      }
+      .meter-track {
+        width: 100%;
+        height: 8px;
+        border-radius: 999px;
+        background: #1c2230;
+        overflow: hidden;
+        margin-bottom: 8px;
+      }
+      .meter-fill {
+        height: 100%;
+        width: 0%;
+        background: linear-gradient(90deg, #2ecc71, #7c5cff);
+        transition: width 60ms linear;
+      }
+      .progress-fill {
+        height: 100%;
+        width: 0%;
+        background: var(--accent);
+        transition: width 80ms linear;
+      }
+      .test-result {
+        margin-top: 10px;
+        padding: 10px 12px;
+        border-radius: 8px;
+        border: 1px solid var(--border);
+        background: #0e121a;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 10px;
+        align-items: center;
+        justify-content: space-between;
+        font-size: 12.5px;
+      }
+      .hidden { display: none !important; }
+      button.danger {
+        background: rgba(231, 76, 60, 0.16);
+        border-color: rgba(231, 76, 60, 0.45);
+        color: #fecaca;
+      }
     </style>
   </head>
   <body>
@@ -138,6 +310,7 @@
           <span class="pill" id="key-pill">Checking...</span>
         </div>
 
+        <h3 class="sub-title">API Key &amp; Live Models</h3>
         <label for="api-key">GEMINI_API_KEY</label>
         <div class="row">
           <input id="api-key" type="password" placeholder="AIza..." autocomplete="off" />
@@ -159,27 +332,90 @@
           <div>
             <label for="thinking-level">Thinking Level</label>
             <select id="thinking-level">
-              <option value="minimal">minimal (fast, BLOCKING tools — recommended)</option>
-              <option value="low">low (NON_BLOCKING tools)</option>
-              <option value="medium">medium (NON_BLOCKING tools)</option>
-              <option value="high">high (NON_BLOCKING tools)</option>
+              <option value="minimal">Minimal (Fast — Recommended)</option>
+              <option value="low">Low</option>
+              <option value="medium">Medium</option>
+              <option value="high">High</option>
             </select>
           </div>
           <div>
-            <label for="sleep-timeout">Auto-Sleep (seconds, 5–300)</label>
+            <label for="sleep-timeout">Auto-Sleep (seconds)</label>
             <input id="sleep-timeout" type="number" min="5" max="300" value="15" />
           </div>
         </div>
+
+        <hr class="sub-divider" />
+        <h3 class="sub-title">Voice &amp; UI Behavior</h3>
+
+        <label for="response-mode">Response Style</label>
+        <select id="response-mode">
+          <option value="quiet">Quiet (Silent on tasks)</option>
+          <option value="normal">Normal (Brief confirmations)</option>
+        </select>
+
+        <div class="behavior-list">
+          <label class="behavior-row" for="voice-response-enabled">
+            <span class="behavior-copy">
+              <span class="behavior-label">Voice Replies</span>
+              <span class="behavior-desc">Speak replies aloud when not suppressed by Quiet Mode.</span>
+            </span>
+            <span class="switch">
+              <input id="voice-response-enabled" type="checkbox" checked />
+              <span class="slider"></span>
+            </span>
+          </label>
+          <label class="behavior-row" for="allow-interruption">
+            <span class="behavior-copy">
+              <span class="behavior-label">Allow Interruption (Barge-In)</span>
+              <span class="behavior-desc">Stop AI playback immediately when you start speaking.</span>
+            </span>
+            <span class="switch">
+              <input id="allow-interruption" type="checkbox" checked />
+              <span class="slider"></span>
+            </span>
+          </label>
+          <label class="behavior-row" for="show-overlay">
+            <span class="behavior-copy">
+              <span class="behavior-label">Thinking Orb Overlay</span>
+              <span class="behavior-desc">Show a floating indicator while actions run on a tab.</span>
+            </span>
+            <span class="switch">
+              <input id="show-overlay" type="checkbox" checked />
+              <span class="slider"></span>
+            </span>
+          </label>
+        </div>
+
+        <hr class="sub-divider" />
+        <h3 class="sub-title">Complex Task Worker (REST)</h3>
+
+        <div class="grid2">
+          <div>
+            <label for="worker-primary-model">Worker Primary Model</label>
+            <input id="worker-primary-model" type="text" value="gemini-3.5-flash-lite" />
+          </div>
+          <div>
+            <label for="worker-fallback-model">Worker Fallback Model</label>
+            <input id="worker-fallback-model" type="text" value="gemini-3.1-flash-lite" />
+          </div>
+        </div>
+
+        <label for="worker-thinking-level">Worker Thinking Level</label>
+        <select id="worker-thinking-level">
+          <option value="LOW">Low — Faster</option>
+          <option value="MEDIUM" selected>Medium — Recommended</option>
+          <option value="HIGH">High — Deepest reasoning</option>
+        </select>
 
         <div class="actions">
           <button id="save-btn" class="primary" type="button">Save Settings</button>
           <button id="reset-btn" type="button">Reset Defaults</button>
           <span id="save-msg" class="status-msg"></span>
         </div>
-        <div class="hint">
+        <p class="card-footer-hint">
           Need a key? Create one at
           <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">Google AI Studio</a>.
-        </div>
+        </p>
       </section>
 
       <section class="card">
@@ -195,7 +431,53 @@
 
       <section class="card">
         <div class="card-header">
-          <h2>3. CDP (Debugger) Assist</h2>
+          <h2>3. Voice Lock &amp; Noise Control</h2>
+          <span class="pill warn" id="voice-lock-pill">Not Trained</span>
+        </div>
+
+        <label class="toggle-line" for="voice-lock-enabled">
+          <input id="voice-lock-enabled" type="checkbox" />
+          <span>Voice Lock (Only My Voice)</span>
+        </label>
+        <div class="hint" style="margin-top: 0;">
+          When ON, only your trained voice wakes and sends commands. When OFF, any voice can wake SkyDiveLite.
+        </div>
+
+        <label for="voice-lock-strictness">Strictness</label>
+        <select id="voice-lock-strictness">
+          <option value="relaxed">Relaxed</option>
+          <option value="balanced" selected>Balanced (Recommended)</option>
+          <option value="strict">Strict</option>
+        </select>
+
+        <div class="actions" style="flex-wrap: wrap;">
+          <button id="train-voice-btn" class="primary" type="button">Train My Voice (15s)</button>
+          <button id="test-voice-btn" type="button" disabled>Test Voice Lock</button>
+          <button id="clear-voice-btn" class="danger" type="button" disabled>Clear Voiceprint</button>
+        </div>
+
+        <div id="trainer-box" class="trainer-box hidden">
+          <div id="trainer-step" class="trainer-step">Step 1 of 4</div>
+          <div id="trainer-prompt" class="trainer-prompt">Preparing microphone...</div>
+          <div class="meter-track" title="Live mic volume">
+            <div id="trainer-meter-fill" class="meter-fill"></div>
+          </div>
+          <div class="meter-track" style="height: 5px;" title="Step progress">
+            <div id="trainer-progress-fill" class="progress-fill"></div>
+          </div>
+        </div>
+
+        <div id="voice-lock-msg" class="status-msg" style="margin-top: 8px;"></div>
+
+        <div id="test-result" class="test-result hidden">
+          <span id="test-badge" class="pill">--</span>
+          <span id="test-metrics">Match --% · MFCC --% · Pitch -- Hz</span>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-header">
+          <h2>4. Deep Control (CDP / Debugger Assist)</h2>
           <span class="pill ok" id="cdp-pill">Enabled</span>
         </div>
         <p class="hint" style="margin-top: 0;">

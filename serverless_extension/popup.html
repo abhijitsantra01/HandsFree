@@ -221,14 +221,33 @@
       </div>
     </div>
 
+    <div id="worker-result-banner" class="banner info hidden" style="display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px;">
+      <span>Last output ready</span>
+      <span style="display: flex; gap: 6px;">
+        <button id="worker-copy-btn" type="button" style="width: auto; padding: 4px 9px; font-size: 11px;">Copy</button>
+        <button id="worker-clear-btn" class="secondary" type="button" style="width: auto; padding: 4px 8px; font-size: 11px;">Clear</button>
+      </span>
+    </div>
+
     <div class="btn-row">
       <button id="voice-toggle-btn" type="button">Start Listening</button>
       <button id="mute-btn" class="secondary" type="button" style="max-width: 84px;">Mute</button>
     </div>
 
+    <div id="active-job-row" class="btn-row hidden">
+      <button id="stop-job-btn" class="danger" type="button">Stop Active Task</button>
+    </div>
+
     <div id="error-line" class="error-line hidden"></div>
 
     <div class="card">
+      <label class="toggle-row" for="quiet-mode-toggle">
+        <span class="toggle-label">Quiet Mode</span>
+        <span class="switch">
+          <input id="quiet-mode-toggle" type="checkbox" checked />
+          <span class="slider"></span>
+        </span>
+      </label>
       <label class="toggle-row" for="voice-response-toggle">
         <span class="toggle-label">Voice Replies</span>
         <span class="switch">
@@ -236,17 +255,13 @@
           <span class="slider"></span>
         </span>
       </label>
-      <label class="toggle-row" for="overlay-toggle">
-        <span class="toggle-label">Thinking Orb</span>
-        <span class="switch">
-          <input id="overlay-toggle" type="checkbox" checked />
-          <span class="slider"></span>
+      <label class="toggle-row" for="voice-lock-toggle">
+        <span class="toggle-label" style="display: flex; align-items: center; gap: 6px;">
+          <span>Voice Lock</span>
+          <button id="train-voice-link" class="link-btn hidden" type="button">Train</button>
         </span>
-      </label>
-      <label class="toggle-row" for="cdp-toggle">
-        <span class="toggle-label">Deep Control</span>
         <span class="switch">
-          <input id="cdp-toggle" type="checkbox" checked />
+          <input id="voice-lock-toggle" type="checkbox" />
           <span class="slider"></span>
         </span>
       </label>

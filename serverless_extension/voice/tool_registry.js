@@ -31,6 +31,13 @@ export const SUPPORTED_BACKEND_TOOLS = new Set([
   "hover_at",
   "type_focused",
   "run_skill",
+  "delegate_complex_task",
+  "write_code",
+  "read_code_lines",
+  "edit_code_lines",
+  "sheets_write_data",
+  "workspace_find_replace",
+  "cancel_active_task",
 ]);
 
 const RETRYABLE_ERRORS = new Set([
@@ -368,18 +375,23 @@ export function buildFunctionDeclarations(behavior = "BLOCKING") {
     },
     {
       name: "scroll_page",
-      description: "Scroll the active webpage up, down, to top, or to bottom.",
+      description:
+        "Universal smart scroll for webpages, inner scrollable panes (Gmail, Drive, Calendar, chat apps), and canvas apps (Google Docs, Sheets, Slides) via automatic CDP mouseWheel fallback.",
       behavior: resolvedBehavior,
       parameters: {
         type: "OBJECT",
         properties: {
           direction: {
             type: "STRING",
-            description: "Scroll direction: up, down, top, or bottom.",
+            description: "Scroll direction: up, down, left, right, top, or bottom.",
           },
           amount: {
             type: "INTEGER",
             description: "Scroll distance in pixels (default 500).",
+          },
+          target: {
+            type: "STRING",
+            description: "Optional pane target: 'auto' (default), 'main', 'sidebar', 'active', or 'page'.",
           },
           tab_id: {
             type: "INTEGER",
@@ -606,6 +618,278 @@ export function buildFunctionDeclarations(behavior = "BLOCKING") {
       behavior: resolvedBehavior,
       parameters: { type: "OBJECT", properties: {} },
     },
+    {
+      name: "delegate_complex_task",
+      description:
+        "Delegate heavy coding, debugging, complex spreadsheet/Google Sheets formulas, tabular data transformations, or deep multi-paragraph analysis to the secondary Flash-Lite reasoning worker. Returns ONLY a short spoken summary; full output is shown in a copyable result card or inserted into the active editor.",
+      behavior: resolvedBehavior,
+      parameters: {
+        type: "OBJECT",
+        properties: {
+          task: {
+            type: "STRING",
+            description:
+              "Full description of the coding, tabular/Sheets, data transformation, or deep analysis task.",
+          },
+          task_type: {
+            type: "STRING",
+            description: "Task category: 'coding', 'tabular', 'analysis', or 'writing'.",
+          },
+          include_page_context: {
+            type: "BOOLEAN",
+            description:
+              "Include active tab URL, title, and extracted text/DOM context (default true).",
+          },
+          delivery_mode: {
+            type: "STRING",
+            description:
+              "Output delivery: 'overlay_card' (default copyable card), 'insert_active' (paste into focused editor/cell with card fallback), or 'summary_only'.",
+          },
+          thinking_level: {
+            type: "STRING",
+            description: "Optional reasoning level: 'LOW', 'MEDIUM', or 'HIGH'.",
+          },
+          target_cell: {
+            type: "STRING",
+            description:
+              "Optional Google Sheets top-left cell (e.g. 'A12', 'A1', 'Sheet2!A1') to pipe generated TSV directly into when finished.",
+          },
+          include_headers: {
+            type: "BOOLEAN",
+            description:
+              "For tabular tasks, set false when appending rows to an existing table so headers are not duplicated (default true).",
+          },
+        },
+        required: ["task"],
+      },
+    },
+    {
+      name: "write_code",
+      description:
+        "Generate clean, complete, 2-space-indented code or a full self-contained HTML webpage and atomically inject it into an open web code editor (Monaco, CodeMirror, Ace, textarea) or show it in the copyable/downloadable/previewable Result Card. ALWAYS prefer this over type_text when writing or creating code or HTML pages.",
+      behavior: resolvedBehavior,
+      parameters: {
+        type: "OBJECT",
+        properties: {
+          prompt: {
+            type: "STRING",
+            description:
+              "Exact description of the code or HTML page to generate.",
+          },
+          language: {
+            type: "STRING",
+            description:
+              "Programming/markup language (default 'html'), e.g. 'html', 'javascript', 'python', 'css', 'sql', 'ts'.",
+          },
+          filename: {
+            type: "STRING",
+            description: "Optional suggested filename, e.g. 'birthday-wish.html'.",
+          },
+          target: {
+            type: "STRING",
+            description:
+              "Delivery target: 'auto' (inject into focused editor or show Result Card), 'editor' (force editor injection), 'card' (Result Card only), or 'preview' (Result Card + open live HTML preview tab).",
+          },
+          replace: {
+            type: "BOOLEAN",
+            description: "Whether to replace existing editor contents (default true).",
+          },
+        },
+        required: ["prompt"],
+      },
+    },
+    {
+      name: "read_code_lines",
+      description:
+        "Search or read exact 1-based numbered lines from an open web code editor (Monaco, CodeMirror 6/5, Ace, textarea) without dumping the entire file. Automatically scrolls the editor to the match/line.",
+      behavior: resolvedBehavior,
+      parameters: {
+        type: "OBJECT",
+        properties: {
+          query: {
+            type: "STRING",
+            description: "Keyword, symbol, or function name to search across the whole document.",
+          },
+          start_line: {
+            type: "INTEGER",
+            description: "1-based first line to read.",
+          },
+          end_line: {
+            type: "INTEGER",
+            description: "1-based last line to read (capped to 80 lines max).",
+          },
+          scroll_to_match: {
+            type: "BOOLEAN",
+            description: "Whether to scroll the editor viewport to the match/start_line (default true).",
+          },
+        },
+      },
+    },
+    {
+      name: "edit_code_lines",
+      description:
+        "Atomically replace (or insert before) an exact 1-based line range in an open web code editor (Monaco, CodeMirror 6/5, Ace, textarea) while preserving undo stack. Always call read_code_lines first and pass expected_snippet.",
+      behavior: resolvedBehavior,
+      parameters: {
+        type: "OBJECT",
+        properties: {
+          start_line: {
+            type: "INTEGER",
+            description: "1-based first line to replace (or insert before if end_line < start_line).",
+          },
+          end_line: {
+            type: "INTEGER",
+            description: "1-based last line to replace (inclusive).",
+          },
+          new_code: {
+            type: "STRING",
+            description: "Exact replacement lines.",
+          },
+          expected_snippet: {
+            type: "STRING",
+            description: "Optional safety guard verifying existing lines match before editing.",
+          },
+        },
+        required: ["start_line", "end_line", "new_code"],
+      },
+    },
+    {
+      name: "sheets_write_data",
+      description:
+        "Strict typed Google Sheets tool (zero pixel guessing). Modes: 'inspect' (headers, blankHeaderCols, nextEmptyCell), 'update_cell' (cell + value), 'update_row' (match/row + updates), 'fill_column' (column + vertical values array + optional start_row), 'append_rows' (2D rows array), 'clear_range' (range e.g. 'H2:J2', no header check), 'undo' (Ctrl+Z), plus legacy 'write'/'append'. Never send tab-separated strings for vertical columns; pass force=true ONLY after the user confirms overwriting colliding cells.",
+      behavior: resolvedBehavior,
+      parameters: {
+        type: "OBJECT",
+        properties: {
+          mode: {
+            type: "STRING",
+            enum: [
+              "inspect",
+              "update_cell",
+              "update_row",
+              "fill_column",
+              "append_rows",
+              "clear_range",
+              "undo",
+              "write",
+              "append",
+            ],
+            description: "Typed Google Sheets operation mode.",
+          },
+          cell: {
+            type: "STRING",
+            description: "Target cell in A1 notation for 'update_cell' or legacy 'write' (e.g. 'F2', 'A1').",
+          },
+          value: {
+            type: "STRING",
+            description: "Single scalar cell value for mode='update_cell'.",
+          },
+          range: {
+            type: "STRING",
+            description: "A1 cell or rectangular range for mode='clear_range' (e.g. 'H2:J2', 'F2:F11').",
+          },
+          column: {
+            type: "STRING",
+            description: "Header name (e.g. 'Chemistry') or column letter ('F') for mode='fill_column'.",
+          },
+          start_row: {
+            type: "INTEGER",
+            description: "1-based start row for mode='fill_column' (defaults to first data row).",
+          },
+          values: {
+            type: "ARRAY",
+            items: { type: "STRING" },
+            description: "Ordered vertical values array for mode='fill_column' (never tab-separated strings).",
+          },
+          rows: {
+            type: "ARRAY",
+            items: { type: "ARRAY", items: { type: "STRING" } },
+            description: "2D array of row arrays for mode='append_rows'.",
+          },
+          force: {
+            type: "BOOLEAN",
+            description: "Override collision/duplicate warning ONLY after explicit user confirmation.",
+          },
+          expected_header: {
+            type: "STRING",
+            description: "Optional header name to verify before writing a cell in mode='write'.",
+          },
+          data: {
+            type: "STRING",
+            description: "Legacy TSV/Markdown/CSV/formula string for 'write'/'append'.",
+          },
+          format: {
+            type: "STRING",
+            description: "Optional format hint: 'auto', 'tsv', 'markdown', 'csv', or 'single_cell'.",
+          },
+          match: {
+            type: "STRING",
+            description: "Row lookup value for mode='update_row' (e.g. 'Robin', 'Michael Wilson', 'CID105').",
+          },
+          row: {
+            type: "INTEGER",
+            description: "1-based row number for mode='update_row' (e.g. 12).",
+          },
+          updates: {
+            type: "OBJECT",
+            description: "Map of { 'Header Name or Col Letter': 'new value' } for mode='update_row'.",
+          },
+        },
+      },
+    },
+    {
+      name: "workspace_find_replace",
+      description:
+        "Deterministically find and replace text inside Google Docs, Google Slides, or Google Sheets using the native Ctrl+H Find & Replace dialog (zero pixel guessing). Best on Sheets for unique text/IDs, emails, typos, or column-scoped exact replacements — for updating a person's salary/field, prefer sheets_write_data({ mode: 'update_row', match, updates }).",
+      behavior: resolvedBehavior,
+      parameters: {
+        type: "OBJECT",
+        properties: {
+          find_text: {
+            type: "STRING",
+            description: "Exact phrase to find.",
+          },
+          replace_text: {
+            type: "STRING",
+            description: "Replacement phrase.",
+          },
+          replace_all: {
+            type: "BOOLEAN",
+            description: "Replace all occurrences instead of the first (default false).",
+          },
+          match_entire_cell: {
+            type: "BOOLEAN",
+            description:
+              "Google Sheets only: match entire cell contents so '59' never hits '59000' (default true on Sheets).",
+          },
+          match_case: {
+            type: "BOOLEAN",
+            description: "Google Sheets only: case-sensitive match (default false).",
+          },
+          range: {
+            type: "STRING",
+            description:
+              "Optional Google Sheets A1 range to select before Ctrl+H (e.g. 'B2:B50' or 'D2:D50').",
+          },
+        },
+        required: ["find_text", "replace_text"],
+      },
+    },
+    {
+      name: "cancel_active_task",
+      description:
+        "Immediately abort any running Flash-Lite background job or pending action. Call this as top priority whenever the user says 'stop', 'cancel', 'abort', 'never mind', or 'don't do that'.",
+      behavior: resolvedBehavior,
+      parameters: {
+        type: "OBJECT",
+        properties: {
+          reason: {
+            type: "STRING",
+            description: "Optional short reason for cancelling.",
+          },
+        },
+      },
+    },
   ];
 }
 
@@ -672,12 +956,28 @@ export class ToolRegistry {
     onStopListening = null,
     onEnterSleep = null,
     onViewportCaptured = null,
+    onComplexTask = null,
+    onWriteCode = null,
+    onReadCodeLines = null,
+    onEditCodeLines = null,
+    onSheetsWriteData = null,
+    onWorkspaceFindReplace = null,
+    onCancelActiveTask = null,
+    getResponseMode = null,
   } = {}) {
     this.browserTools = browserTools;
     this.pageTools = pageTools;
     this._onStopListening = onStopListening;
     this._onEnterSleep = onEnterSleep;
     this._onViewportCaptured = onViewportCaptured;
+    this._onComplexTask = onComplexTask;
+    this._onWriteCode = onWriteCode;
+    this._onReadCodeLines = onReadCodeLines;
+    this._onEditCodeLines = onEditCodeLines;
+    this._onSheetsWriteData = onSheetsWriteData;
+    this._onWorkspaceFindReplace = onWorkspaceFindReplace;
+    this._onCancelActiveTask = onCancelActiveTask;
+    this._getResponseMode = typeof getResponseMode === "function" ? getResponseMode : () => "quiet";
     this._pendingConfirmations = new Map();
 
     this._handlers = this._buildHandlerMap();
@@ -717,6 +1017,34 @@ export class ToolRegistry {
       map.hover_at = (args) => p.hover_at(args);
       map.type_focused = (args) => p.type_focused(args);
       map.run_skill = (args) => p.run_skill(args);
+    }
+
+    if (typeof this._onComplexTask === "function") {
+      map.delegate_complex_task = (args) => this._onComplexTask(args);
+    }
+
+    if (typeof this._onWriteCode === "function") {
+      map.write_code = (args) => this._onWriteCode(args);
+    }
+
+    if (typeof this._onReadCodeLines === "function") {
+      map.read_code_lines = (args) => this._onReadCodeLines(args);
+    }
+
+    if (typeof this._onEditCodeLines === "function") {
+      map.edit_code_lines = (args) => this._onEditCodeLines(args);
+    }
+
+    if (typeof this._onSheetsWriteData === "function") {
+      map.sheets_write_data = (args) => this._onSheetsWriteData(args);
+    }
+
+    if (typeof this._onWorkspaceFindReplace === "function") {
+      map.workspace_find_replace = (args) => this._onWorkspaceFindReplace(args);
+    }
+
+    if (typeof this._onCancelActiveTask === "function") {
+      map.cancel_active_task = (args) => this._onCancelActiveTask(args);
     }
 
     return map;
@@ -812,7 +1140,13 @@ export class ToolRegistry {
     }
 
     const normalized = normalizeToolResponse(result);
-    normalized.voiceMode = classifyVoiceMode(tool, args, normalized);
+    const mode = this._getResponseMode() === "normal" ? "normal" : "quiet";
+    normalized.voiceMode = classifyVoiceMode(tool, args, normalized, mode);
+    if (normalized.voiceMode === "silent" && mode === "quiet") {
+      // Omit chatty prose strings so Gemini is not nudged to repeat them.
+      delete normalized.message;
+      delete normalized.summary;
+    }
     return normalized;
   }
 }
