@@ -5,7 +5,14 @@
 
 import { clampSleepTimeoutSec, getConfig, normalizeVoiceLockStrictness } from "./core/config.js";
 import { resolveModelChain, resolveModelConfig } from "./voice/model_catalog.js";
-import { PreLlmVoiceLockGate, VadGate, WakeStandbyGate } from "./voice/vad_gate.js";
+import {
+  DEFAULT_WAKE_VERIFY_HOLD_MS,
+  DEFAULT_WAKE_VERIFY_MAX_WAIT_MS,
+  PreLlmVoiceLockGate,
+  VadGate,
+  WakeStandbyGate,
+  prepareWakeFlushFrames,
+} from "./voice/vad_gate.js";
 import {
   SessionManager,
   SessionState,
@@ -92,13 +99,19 @@ function measurePcmChunk(base64Data, mimeType) {
 
 // Sleep, auto-wake & Session-Level Voice Lock state
 const MAX_WAKE_QUEUE_FRAMES = 250; // ~8 seconds max @ 32 ms/frame (prevents unbounded RAM growth)
-const WAKE_VERIFY_HOLD_MS = 550;
+const WAKE_VERIFY_HOLD_MS = DEFAULT_WAKE_VERIFY_HOLD_MS; // 320 ms first check
+const WAKE_VERIFY_MAX_WAIT_MS = DEFAULT_WAKE_VERIFY_MAX_WAIT_MS; // 950 ms cap
 const WAKE_FRAME_MS = 32;
+const POST_SLEEP_ECHO_COOLDOWN_MS = 350;
+const SPECULATIVE_COOLDOWN_MS = 2000;
 const KEEPALIVE_INTERVAL_MS = 20000;
 const RETRY_DELAY_MS = 250;
 let pendingWakeFrames = [];
 let wakeSpeechEndedDuringConnect = false;
 let usedResumptionHandle = false;
+let speculativeActive = false;
+let speculativeSetupReady = false;
+let speculativeCooldownUntil = 0;
 let sleepCheckTimer = null;
 let keepaliveTimer = null;
 let reconnectTimer = null;
@@ -114,6 +127,7 @@ const wakeStandbyGate = new WakeStandbyGate({
   vadGate,
   voiceLockGate,
   holdMs: WAKE_VERIFY_HOLD_MS,
+  maxWaitMs: WAKE_VERIFY_MAX_WAIT_MS,
   frameDurationMs: WAKE_FRAME_MS,
   maxQueueFrames: MAX_WAKE_QUEUE_FRAMES,
 });
@@ -318,11 +332,15 @@ function enterSleepMode(reason = "enter_sleep") {
     captureCtx.resume().catch(() => {});
   }
   vadGate.resetAll();
+  // Post-sleep echo cooldown: ignore speaker tail / room reverb right after playbackCtx.suspend().
+  vadGate.micResumeAt = Date.now() + POST_SLEEP_ECHO_COOLDOWN_MS;
   voiceLockGate.reset();
   resetWakeVerification();
   pendingToolCalls = 0;
   pendingWakeFrames = [];
   wakeSpeechEndedDuringConnect = false;
+  speculativeActive = false;
+  speculativeSetupReady = false;
   awaitingConfirmationReply = false;
   sessionManager.enterSleep(reason);
   console.log(
@@ -332,18 +350,24 @@ function enterSleepMode(reason = "enter_sleep") {
 
 function flushWakeAudioQueue(ws) {
   if (pendingWakeFrames.length === 0) return;
-  const frames = pendingWakeFrames.slice();
+  const rawFrames = pendingWakeFrames.slice();
   const endedDuringConnect = wakeSpeechEndedDuringConnect;
   pendingWakeFrames = [];
   wakeSpeechEndedDuringConnect = false;
-  for (const frame of frames) {
+  const prepared = prepareWakeFlushFrames(rawFrames, vadGate.threshold, {
+    maxTrailingSilenceFrames: 8,
+    inspectTailFrames: 8,
+  });
+  for (const frame of prepared.frames) {
     sendJson(ws, buildAudioChunkMessage(bytesToBase64(frame)));
   }
+  const sendEnd = endedDuringConnect || prepared.shouldSendStreamEnd;
   console.log(
-    `[HandsFree FlushedWakeFrames ${ts()}] Flushed ${frames.length} frame(s)` +
-      (endedDuringConnect ? " + audioStreamEnd" : "")
+    `[HandsFree FlushedWakeFrames ${ts()}] Flushed ${prepared.frames.length}/${rawFrames.length} frame(s)` +
+      (prepared.trimmedCount > 0 ? ` (trimmed ${prepared.trimmedCount} silent tail)` : "") +
+      (sendEnd ? " + audioStreamEnd" : " (mid-speech)")
   );
-  if (endedDuringConnect) {
+  if (sendEnd) {
     sendJson(ws, buildAudioStreamEndMessage());
     console.log(`[HandsFree AudioStreamEnd ${ts()}] Sent immediately after wake flush.`);
   }
@@ -384,33 +408,104 @@ async function startMicCapture(epoch) {
     // Zero-token sleep mode: run local VAD (+ Voice Lock when enabled), zero WebSocket traffic.
     if (sessionManager.state === SessionState.SLEEPING) {
       const wakeOut = wakeStandbyGate.process(pcmInt16, { manualStop: sessionManager.manualStop });
+      if (wakeOut.action === "drop") {
+        if (wakeOut.warnMissingProfile) {
+          console.warn(
+            `[HandsFree Wake ${ts()}] Voice Lock is ON without a trained voiceprint — refusing auto-wake (reason=${wakeOut.result?.reason || "voice_lock_no_profile"}).`
+          );
+        }
+        return;
+      }
       if (wakeOut.onsetStarted && wakeOut.action === "hold") {
         console.log(
           `[HandsFree Wake ${ts()}] mode=SLEEPING onset energy=${Number(wakeOut.energy || 0).toFixed(4)} >= ${vadGate.wakeThreshold.toFixed(4)} -> verifying...`
         );
+        if (
+          voiceLockEnabled &&
+          voiceProfile &&
+          !speculativeActive &&
+          Date.now() >= speculativeCooldownUntil
+        ) {
+          speculativeActive = true;
+          speculativeSetupReady = false;
+          connectGeminiLive({
+            isReconnect: true,
+            overrideConfig: lastSessionConfig,
+            speculative: true,
+          });
+        }
         return;
       }
       if (wakeOut.action === "reject") {
+        if (speculativeActive) {
+          speculativeActive = false;
+          speculativeSetupReady = false;
+          speculativeCooldownUntil = Date.now() + SPECULATIVE_COOLDOWN_MS;
+          isIntentionalSleepClose = true;
+          sessionEpoch = sessionManager.nextEpoch();
+          setupComplete = false;
+          closeActiveSocket();
+          pendingWakeFrames = [];
+          console.log(`[HandsFree Wake ${ts()}] Aborted speculative pre-connect (rejected)`);
+        }
         const r = wakeOut.result || {};
         console.log(
-          `[HandsFree Wake ${ts()}] mode=SLEEPING sampleRate=16000 frames=${wakeOut.verifyFrameCount ?? 0} peakRms=${Number(r.peakRms || 0).toFixed(4)} voicedFrames=${r.voicedFrames ?? 0} score=${r.score ?? 0}/${r.threshold ?? 0} mfcc=${r.mfccScore ?? 0} f0=${r.f0Score ?? 0} reason=${r.reason || "rejected"}`
+          `[HandsFree Wake ${ts()}] REJECT`,
+          {
+            lockActive: Boolean(wakeOut.lockActive),
+            reason: r.reason || "rejected",
+            voicedFrames: r.voicedFrames ?? 0,
+            rms: Number(Number(r.peakRms || wakeOut.energy || 0).toFixed(4)),
+            wakeThreshold: Number(vadGate.wakeThreshold.toFixed(4)),
+            mfccScore: r.mfccScore ?? 0,
+            f0Score: r.f0Score ?? 0,
+            score: r.score ?? 0,
+            threshold: r.threshold ?? 0,
+          }
         );
         return;
       }
       if (wakeOut.action === "wake") {
         pendingWakeFrames = wakeOut.bufferedFrames.slice(-MAX_WAKE_QUEUE_FRAMES);
         wakeSpeechEndedDuringConnect = false;
-        if (wakeOut.result) {
-          const r = wakeOut.result;
-          console.log(
-            `[HandsFree Wake ${ts()}] mode=SLEEPING sampleRate=16000 frames=${wakeOut.verifyFrameCount ?? 0} peakRms=${Number(r.peakRms || 0).toFixed(4)} voicedFrames=${r.voicedFrames ?? 0} score=${r.score}/${r.threshold} mfcc=${r.mfccScore ?? 0} f0=${r.f0Score ?? 0} reason=${r.reason || "accepted"} -> reconnecting (${pendingWakeFrames.length} buffered)...`
-          );
-        } else {
-          console.log(
-            `[HandsFree Wake ${ts()}] mode=SLEEPING speech energy=${Number(wakeOut.energy || 0).toFixed(4)} -> reconnecting (${pendingWakeFrames.length} buffered)...`
-          );
-        }
+        const r = wakeOut.result || {};
+        console.log(
+          `[HandsFree Wake ${ts()}] WAKE`,
+          {
+            lockActive: Boolean(wakeOut.lockActive),
+            reason: r.reason || (wakeOut.lockActive ? "accepted" : "open_vad"),
+            voicedFrames: r.voicedFrames ?? wakeOut.verifyFrameCount ?? 0,
+            rms: Number(Number(r.peakRms || wakeOut.energy || 0).toFixed(4)),
+            wakeThreshold: Number(vadGate.wakeThreshold.toFixed(4)),
+            mfccScore: r.mfccScore ?? 0,
+            f0Score: r.f0Score ?? 0,
+            score: r.score ?? 0,
+            threshold: r.threshold ?? 0,
+            buffered: pendingWakeFrames.length,
+            speculativeReady: Boolean(speculativeActive && speculativeSetupReady),
+          }
+        );
         isIntentionalSleepClose = false;
+        if (speculativeActive && speculativeSetupReady && socket && socket.readyState === WebSocket.OPEN) {
+          speculativeActive = false;
+          speculativeSetupReady = false;
+          setupComplete = true;
+          reconnectAttempts = 0;
+          clearReconnectTimer();
+          sessionManager.onSetupComplete(currentModelConfig?.wireModel);
+          startSleepTimer();
+          startKeepalive();
+          flushWakeAudioQueue(socket);
+          return;
+        }
+        if (speculativeActive && socket && (socket.readyState === WebSocket.CONNECTING || socket.readyState === WebSocket.OPEN)) {
+          speculativeActive = false;
+          sessionManager.wake();
+          sessionManager.onConnecting(currentModelConfig?.wireModel);
+          return;
+        }
+        speculativeActive = false;
+        speculativeSetupReady = false;
         sessionManager.wake();
         connectGeminiLive({ isReconnect: true, overrideConfig: lastSessionConfig });
       }
@@ -639,6 +734,12 @@ async function handleServerMessage(ws, epoch, rawData) {
   }
 
   if (msg.setupComplete !== undefined) {
+    if (speculativeActive) {
+      // Hold setupComplete silently in SLEEPING until Voice Lock explicitly approves.
+      speculativeSetupReady = true;
+      console.log(`[HandsFree SetupComplete ${ts()}] Speculative socket ready (holding in SLEEPING pending Voice Lock)`);
+      return;
+    }
     setupComplete = true;
     reconnectAttempts = 0;
     clearReconnectTimer();
@@ -752,7 +853,7 @@ async function handleServerMessage(ws, epoch, rawData) {
   }
 }
 
-async function connectGeminiLive({ isReconnect = false, overrideConfig = null } = {}) {
+async function connectGeminiLive({ isReconnect = false, overrideConfig = null, speculative = false } = {}) {
   const cfg = overrideConfig
     ? { ...(await getConfig()), ...overrideConfig }
     : await getConfig();
@@ -818,8 +919,12 @@ async function connectGeminiLive({ isReconnect = false, overrideConfig = null } 
 
   const epoch = sessionManager.nextEpoch();
   sessionEpoch = epoch;
-  isIntentionalSleepClose = false;
-  sessionManager.onConnecting(currentModelConfig.wireModel);
+  if (!speculative) {
+    isIntentionalSleepClose = false;
+    speculativeActive = false;
+    speculativeSetupReady = false;
+    sessionManager.onConnecting(currentModelConfig.wireModel);
+  }
   startKeepalive();
 
   try {
@@ -868,11 +973,19 @@ async function connectGeminiLive({ isReconnect = false, overrideConfig = null } 
   };
 
   ws.onerror = () => {
-    if (isIntentionalSleepClose || sessionManager.state === SessionState.SLEEPING) return;
+    if (isIntentionalSleepClose || speculativeActive || sessionManager.state === SessionState.SLEEPING) return;
     // Handled in onclose with fallback/classification logic.
   };
 
   ws.onclose = (event) => {
+    if (speculativeActive) {
+      if (epoch === sessionEpoch) {
+        speculativeActive = false;
+        speculativeSetupReady = false;
+        socket = null;
+      }
+      return;
+    }
     if (isIntentionalSleepClose || sessionManager.state === SessionState.SLEEPING) return;
     if (epoch !== sessionEpoch) return;
     socket = null;
@@ -977,6 +1090,8 @@ function stopSession({ sleep = false } = {}) {
   setupComplete = false;
   pendingWakeFrames = [];
   wakeSpeechEndedDuringConnect = false;
+  speculativeActive = false;
+  speculativeSetupReady = false;
   awaitingConfirmationReply = false;
   resetWakeVerification();
   voiceLockGate.reset();

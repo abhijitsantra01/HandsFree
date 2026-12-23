@@ -4,354 +4,87 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>HandsFree Setup</title>
-    <style>
-      :root {
-        color-scheme: dark;
-        --bg: #0c0f15;
-        --card: #151a24;
-        --border: #273043;
-        --text: #e9eef7;
-        --muted: #93a1b9;
-        --accent: #7c5cff;
-        --accent-hover: #8f72ff;
-        --ok: #2ecc71;
-        --warn: #f1c40f;
-        --err: #ff6b6b;
-      }
-      * { box-sizing: border-box; }
-      body {
-        margin: 0;
-        padding: 32px 16px;
-        background: var(--bg);
-        color: var(--text);
-        font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      }
-      main {
-        max-width: 620px;
-        margin: 0 auto;
-      }
-      header {
-        margin-bottom: 24px;
-      }
-      h1 {
-        margin: 0 0 6px;
-        font-size: 22px;
-      }
-      .subtitle {
-        color: var(--muted);
-        margin: 0;
-      }
-      .card {
-        background: var(--card);
-        border: 1px solid var(--border);
-        border-radius: 12px;
-        padding: 20px 22px 22px;
-        margin-bottom: 18px;
-      }
-      .card-header {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 12px;
-        margin-bottom: 14px;
-      }
-      .sub-divider {
-        border: 0;
-        border-top: 1px solid rgba(255, 255, 255, 0.08);
-        margin: 18px 0 14px;
-      }
-      .sub-title {
-        font-size: 12.5px;
-        font-weight: 650;
-        letter-spacing: 0.03em;
-        text-transform: uppercase;
-        color: var(--muted);
-        margin: 0 0 10px;
-      }
-      .behavior-list {
-        margin-top: 12px;
-        border: 1px solid rgba(255, 255, 255, 0.07);
-        border-radius: 10px;
-        background: #0e121a;
-        padding: 2px 14px;
-      }
-      .behavior-row {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 16px;
-        padding: 11px 0;
-        margin: 0;
-        cursor: pointer;
-        user-select: none;
-      }
-      .behavior-row + .behavior-row {
-        border-top: 1px solid rgba(255, 255, 255, 0.06);
-      }
-      .behavior-copy {
-        display: flex;
-        flex-direction: column;
-        gap: 2px;
-        min-width: 0;
-      }
-      .behavior-label {
-        font-size: 13.5px;
-        font-weight: 550;
-        color: var(--text);
-      }
-      .behavior-desc {
-        font-size: 12px;
-        color: var(--muted);
-        line-height: 1.35;
-      }
-      .switch {
-        position: relative;
-        display: inline-block;
-        width: 40px;
-        height: 22px;
-        flex-shrink: 0;
-      }
-      .switch input {
-        opacity: 0;
-        width: 0;
-        height: 0;
-        position: absolute;
-      }
-      .slider {
-        position: absolute;
-        inset: 0;
-        background: #2b3345;
-        border: 1px solid #394359;
-        border-radius: 999px;
-        transition: background 0.18s ease, border-color 0.18s ease;
-      }
-      .slider::before {
-        content: "";
-        position: absolute;
-        width: 16px;
-        height: 16px;
-        left: 2px;
-        top: 2px;
-        border-radius: 50%;
-        background: #cbd5e1;
-        transition: transform 0.18s ease, background 0.18s ease;
-      }
-      .switch input:checked + .slider {
-        background: var(--accent);
-        border-color: var(--accent);
-      }
-      .switch input:checked + .slider::before {
-        transform: translateX(18px);
-        background: #ffffff;
-      }
-      .switch input:focus-visible + .slider {
-        box-shadow: 0 0 0 2px rgba(124, 92, 255, 0.45);
-      }
-      .card-footer-hint {
-        font-size: 12px;
-        color: var(--muted);
-        margin: 12px 0 0;
-        padding-bottom: 2px;
-        line-height: 1.5;
-      }
-      h2 {
-        margin: 0;
-        font-size: 16px;
-      }
-      .pill {
-        font-size: 12px;
-        padding: 3px 10px;
-        border-radius: 999px;
-        border: 1px solid var(--border);
-        color: var(--muted);
-      }
-      .pill.ok { color: var(--ok); border-color: rgba(46, 204, 113, 0.45); background: rgba(46, 204, 113, 0.12); }
-      .pill.warn { color: var(--warn); border-color: rgba(241, 196, 15, 0.45); background: rgba(241, 196, 15, 0.12); }
-      .pill.err { color: var(--err); border-color: rgba(255, 107, 107, 0.45); background: rgba(255, 107, 107, 0.12); }
-      label {
-        display: block;
-        margin: 10px 0 4px;
-        font-size: 13px;
-        color: var(--muted);
-      }
-      input, select {
-        width: 100%;
-        padding: 9px 11px;
-        border-radius: 8px;
-        border: 1px solid var(--border);
-        background: #0e121a;
-        color: var(--text);
-        font-size: 14px;
-      }
-      .row {
-        display: flex;
-        gap: 8px;
-        align-items: center;
-      }
-      .row > input { flex: 1; }
-      .grid2 {
-        display: grid;
-        grid-template-columns: 1fr 1fr;
-        gap: 12px;
-      }
-      .grid2 > div { min-width: 0; }
-      button {
-        padding: 9px 14px;
-        border-radius: 8px;
-        border: 1px solid var(--border);
-        background: #1f2635;
-        color: var(--text);
-        font-weight: 600;
-        cursor: pointer;
-      }
-      button.primary {
-        background: var(--accent);
-        border-color: var(--accent);
-        color: #fff;
-      }
-      button.primary:hover { background: var(--accent-hover); }
-      button:disabled { opacity: 0.6; cursor: default; }
-      .actions {
-        margin-top: 20px;
-        display: flex;
-        gap: 10px;
-        align-items: center;
-      }
-      .status-msg {
-        font-size: 13px;
-        color: var(--ok);
-      }
-      a { color: #a792ff; text-decoration: none; }
-      a:hover { text-decoration: underline; }
-      .hint { font-size: 12px; color: var(--muted); margin-top: 8px; }
-      .toggle-line {
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        margin: 10px 0 4px;
-        cursor: pointer;
-        color: var(--text);
-        font-size: 13.5px;
-      }
-      .toggle-line input[type="checkbox"] {
-        width: auto;
-        accent-color: var(--accent);
-        cursor: pointer;
-      }
-      .trainer-box {
-        margin-top: 12px;
-        padding: 12px 14px;
-        border-radius: 10px;
-        border: 1px solid var(--border);
-        background: #0e121a;
-      }
-      .trainer-step {
-        font-size: 12px;
-        color: var(--muted);
-        margin-bottom: 4px;
-      }
-      .trainer-prompt {
-        font-size: 14px;
-        font-weight: 600;
-        color: var(--text);
-        margin-bottom: 10px;
-      }
-      .meter-track {
-        width: 100%;
-        height: 8px;
-        border-radius: 999px;
-        background: #1c2230;
-        overflow: hidden;
-        margin-bottom: 8px;
-      }
-      .meter-fill {
-        height: 100%;
-        width: 0%;
-        background: linear-gradient(90deg, #2ecc71, #7c5cff);
-        transition: width 60ms linear;
-      }
-      .progress-fill {
-        height: 100%;
-        width: 0%;
-        background: var(--accent);
-        transition: width 80ms linear;
-      }
-      .test-result {
-        margin-top: 10px;
-        padding: 10px 12px;
-        border-radius: 8px;
-        border: 1px solid var(--border);
-        background: #0e121a;
-        display: flex;
-        flex-wrap: wrap;
-        gap: 10px;
-        align-items: center;
-        justify-content: space-between;
-        font-size: 12.5px;
-      }
-      .hidden { display: none !important; }
-      button.danger {
-        background: rgba(231, 76, 60, 0.16);
-        border-color: rgba(231, 76, 60, 0.45);
-        color: #fecaca;
-      }
-    </style>
+    <link rel="stylesheet" href="styles.css" />
   </head>
-  <body>
-    <main>
-      <header>
-        <h1>HandsFree Setup</h1>
-        <p class="subtitle">100% in-browser voice agent. Your API key stays strictly inside <code>chrome.storage.local</code>.</p>
+  <body class="setup-page">
+    <main class="setup-shell">
+      <header class="setup-header">
+        <div class="setup-header-top">
+          <h1>HandsFree Setup</h1>
+          <label class="theme-toggle" for="light-mode-toggle" title="Toggle light / dark mode" aria-label="Toggle light / dark mode">
+            <input id="light-mode-toggle" type="checkbox" class="sr-only" />
+            <svg class="icon theme-icon-sun" viewBox="0 0 24 24" aria-hidden="true">
+              <circle cx="12" cy="12" r="4"></circle>
+              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+            </svg>
+            <svg class="icon theme-icon-moon" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+            </svg>
+          </label>
+        </div>
+        <p class="setup-subtitle">Local-first Chrome voice agent. Your API key stays strictly inside <code>chrome.storage.local</code>.</p>
       </header>
 
-      <section class="card">
-        <div class="card-header">
+      <section class="setup-section">
+        <div class="section-header">
           <h2>1. Gemini API Key (BYOK) &amp; Models</h2>
           <span class="pill" id="key-pill">Checking...</span>
         </div>
 
-        <h3 class="sub-title">API Key &amp; Live Models</h3>
-        <label for="api-key">GEMINI_API_KEY</label>
-        <div class="row">
-          <input id="api-key" type="password" placeholder="AIza..." autocomplete="off" />
-          <button id="toggle-key-btn" type="button">Show</button>
-        </div>
-
-        <div class="grid2">
-          <div>
-            <label for="primary-model">Primary Model</label>
-            <input id="primary-model" type="text" value="models/gemini-4-live" />
-          </div>
-          <div>
-            <label for="fallback-model">Fallback Model</label>
-            <input id="fallback-model" type="text" value="models/gemini-3.8-live" />
+        <h3 class="sub-label first">API Key &amp; Live Models</h3>
+        <div class="field">
+          <label for="api-key">GEMINI_API_KEY</label>
+          <div class="input-row">
+            <input id="api-key" class="mono-input" type="password" placeholder="AIza..." autocomplete="off" />
+            <button id="toggle-key-btn" class="secondary" type="button">Show</button>
           </div>
         </div>
 
         <div class="grid2">
           <div>
-            <label for="thinking-level">Thinking Level</label>
-            <select id="thinking-level">
-              <option value="minimal">Minimal (Fast — Recommended)</option>
-              <option value="low">Low</option>
-              <option value="medium">Medium</option>
-              <option value="high">High</option>
-            </select>
+            <div class="field">
+              <label for="primary-model">Primary Model</label>
+              <input id="primary-model" class="mono-input" type="text" value="models/gemini-4-live" />
+            </div>
           </div>
           <div>
-            <label for="sleep-timeout">Auto-Sleep (seconds)</label>
-            <input id="sleep-timeout" type="number" min="5" max="300" value="15" />
+            <div class="field">
+              <label for="fallback-model">Fallback Model</label>
+              <input id="fallback-model" class="mono-input" type="text" value="models/gemini-3.8-live" />
+            </div>
+          </div>
+        </div>
+
+        <div class="grid2">
+          <div>
+            <div class="field">
+              <label for="thinking-level">Thinking Level</label>
+              <select id="thinking-level">
+                <option value="minimal">Minimal (Fast — Recommended)</option>
+                <option value="low">Low</option>
+                <option value="medium">Medium</option>
+                <option value="high">High</option>
+              </select>
+            </div>
+          </div>
+          <div>
+            <div class="field">
+              <label for="sleep-timeout">Auto-Sleep (seconds)</label>
+              <input id="sleep-timeout" class="mono-input" type="number" min="5" max="300" value="15" />
+            </div>
           </div>
         </div>
 
         <hr class="sub-divider" />
-        <h3 class="sub-title">Voice &amp; UI Behavior</h3>
+        <h3 class="sub-label">Voice &amp; UI Behavior</h3>
 
-        <label for="response-mode">Response Style</label>
-        <select id="response-mode">
-          <option value="quiet">Quiet (Silent on tasks)</option>
-          <option value="normal">Normal (Brief confirmations)</option>
-        </select>
+        <div class="field">
+          <label for="response-mode">Response Style</label>
+          <select id="response-mode">
+            <option value="quiet">Quiet (Silent on tasks)</option>
+            <option value="normal">Normal (Brief confirmations)</option>
+          </select>
+        </div>
 
         <div class="behavior-list">
           <label class="behavior-row" for="voice-response-enabled">
@@ -387,72 +120,85 @@
         </div>
 
         <hr class="sub-divider" />
-        <h3 class="sub-title">Complex Task Worker (REST)</h3>
+        <h3 class="sub-label">Complex Task Worker (REST)</h3>
 
         <div class="grid2">
           <div>
-            <label for="worker-primary-model">Worker Primary Model</label>
-            <input id="worker-primary-model" type="text" value="gemini-3.5-flash-lite" />
+            <div class="field">
+              <label for="worker-primary-model">Worker Primary Model</label>
+              <input id="worker-primary-model" class="mono-input" type="text" value="gemini-3.5-flash-lite" />
+            </div>
           </div>
           <div>
-            <label for="worker-fallback-model">Worker Fallback Model</label>
-            <input id="worker-fallback-model" type="text" value="gemini-3.1-flash-lite" />
+            <div class="field">
+              <label for="worker-fallback-model">Worker Fallback Model</label>
+              <input id="worker-fallback-model" class="mono-input" type="text" value="gemini-3.1-flash-lite" />
+            </div>
           </div>
         </div>
 
-        <label for="worker-thinking-level">Worker Thinking Level</label>
-        <select id="worker-thinking-level">
-          <option value="LOW">Low — Faster</option>
-          <option value="MEDIUM" selected>Medium — Recommended</option>
-          <option value="HIGH">High — Deepest reasoning</option>
-        </select>
+        <div class="field">
+          <label for="worker-thinking-level">Worker Thinking Level</label>
+          <select id="worker-thinking-level">
+            <option value="LOW">Low — Faster</option>
+            <option value="MEDIUM" selected>Medium — Recommended</option>
+            <option value="HIGH">High — Deepest reasoning</option>
+          </select>
+        </div>
 
-        <div class="actions">
+        <div class="actions-row">
           <button id="save-btn" class="primary" type="button">Save Settings</button>
-          <button id="reset-btn" type="button">Reset Defaults</button>
+          <button id="reset-btn" class="secondary" type="button">Reset Defaults</button>
           <span id="save-msg" class="status-msg"></span>
         </div>
-        <p class="card-footer-hint">
+        <p class="footer-hint">
           Need a key? Create one at
           <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">Google AI Studio</a>.
         </p>
       </section>
 
-      <section class="card">
-        <div class="card-header">
+      <section class="setup-section">
+        <div class="section-header">
           <h2>2. Microphone Permission</h2>
           <span class="pill warn" id="mic-pill">Checking...</span>
         </div>
-        <p class="hint" style="margin-top: 0;">
+        <p class="section-desc">
           Chrome requires granting microphone access on a visible extension page before the hidden offscreen voice engine can capture audio.
         </p>
         <button id="mic-btn" class="primary" type="button">Grant Microphone Access</button>
       </section>
 
-      <section class="card">
-        <div class="card-header">
+      <section class="setup-section">
+        <div class="section-header">
           <h2>3. Voice Lock &amp; Noise Control</h2>
           <span class="pill warn" id="voice-lock-pill">Not Trained</span>
         </div>
 
-        <label class="toggle-line" for="voice-lock-enabled">
-          <input id="voice-lock-enabled" type="checkbox" />
-          <span>Voice Lock (Only My Voice)</span>
-        </label>
-        <div class="hint" style="margin-top: 0;">
-          When ON, only your trained voice wakes and sends commands. When OFF, any voice can wake HandsFree.
+        <div class="behavior-list" style="margin-top: 0; border-top: none;">
+          <label class="behavior-row" for="voice-lock-enabled" style="padding-top: 2px;">
+            <span class="behavior-copy">
+              <span class="behavior-label">Voice Lock (Only My Voice)</span>
+              <span class="behavior-desc">When ON, only your trained voice wakes and sends commands. When OFF, any voice can wake HandsFree.</span>
+            </span>
+            <span class="switch">
+              <input id="voice-lock-enabled" type="checkbox" />
+              <span class="slider"></span>
+            </span>
+          </label>
         </div>
 
-        <label for="voice-lock-strictness">Strictness</label>
-        <select id="voice-lock-strictness">
-          <option value="relaxed">Relaxed</option>
-          <option value="balanced" selected>Balanced (Recommended)</option>
-          <option value="strict">Strict</option>
-        </select>
+        <div class="field" style="margin-top: 12px;">
+          <label for="voice-lock-strictness">Strictness</label>
+          <select id="voice-lock-strictness">
+            <option value="relaxed">Relaxed</option>
+            <option value="balanced" selected>Balanced (Recommended)</option>
+            <option value="strict">Strict</option>
+          </select>
+        </div>
 
-        <div class="actions" style="flex-wrap: wrap;">
+        <div class="actions-row">
           <button id="train-voice-btn" class="primary" type="button">Train My Voice (15s)</button>
-          <button id="test-voice-btn" type="button" disabled>Test Voice Lock</button>
+          <button id="test-voice-btn" class="secondary" type="button" disabled>Test Voice Lock</button>
           <button id="clear-voice-btn" class="danger" type="button" disabled>Clear Voiceprint</button>
         </div>
 
@@ -462,12 +208,12 @@
           <div class="meter-track" title="Live mic volume">
             <div id="trainer-meter-fill" class="meter-fill"></div>
           </div>
-          <div class="meter-track" style="height: 5px;" title="Step progress">
+          <div class="meter-track thin" title="Step progress">
             <div id="trainer-progress-fill" class="progress-fill"></div>
           </div>
         </div>
 
-        <div id="voice-lock-msg" class="status-msg" style="margin-top: 8px;"></div>
+        <div id="voice-lock-msg" class="status-msg" style="margin-top: 10px; margin-left: 0;"></div>
 
         <div id="test-result" class="test-result hidden">
           <span id="test-badge" class="pill">--</span>
@@ -475,16 +221,22 @@
         </div>
       </section>
 
-      <section class="card">
-        <div class="card-header">
+      <section class="setup-section">
+        <div class="section-header">
           <h2>4. Deep Control (CDP / Debugger Assist)</h2>
           <span class="pill ok" id="cdp-pill">Enabled</span>
         </div>
-        <p class="hint" style="margin-top: 0;">
+        <p class="section-desc">
           Enables trusted CDP keypresses (<code>f</code>, <code>m</code>, <code>i</code>), AXTree inspection, canvas clicking, and viewport capture.
         </p>
-        <button id="cdp-btn" type="button">Enable CDP Assist</button>
+        <button id="cdp-btn" class="secondary" type="button">Enable CDP Assist</button>
       </section>
+
+      <footer class="setup-footer">
+        <span class="shortcut-item"><kbd>Alt+Shift+S</kbd> Start / Stop</span>
+        <span class="shortcut-item"><kbd>Alt+Shift+M</kbd> Mute</span>
+        <span class="shortcut-item"><kbd>Alt+Shift+X</kbd> Cancel task</span>
+      </footer>
     </main>
 
     <script type="module" src="setup.js"></script>

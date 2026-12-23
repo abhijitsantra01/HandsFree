@@ -4,6 +4,7 @@
  */
 
 export const ALLOWED_VOICE_LOCK_STRICTNESS = Object.freeze(["relaxed", "balanced", "strict"]);
+export const ALLOWED_THEMES = Object.freeze(["dark", "light"]);
 
 export const DEFAULT_CONFIG = Object.freeze({
   geminiApiKey: "",
@@ -17,6 +18,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   responseMode: "quiet",
   allowInterruption: true,
   sleepTimeoutSec: 15,
+  theme: "dark",
   voiceLockEnabled: false,
   voiceLockStrictness: "balanced",
   voiceProfile: null,
@@ -26,6 +28,10 @@ export const DEFAULT_CONFIG = Object.freeze({
   languageCode: "en-US",
   voiceName: "",
 });
+
+export function normalizeTheme(value) {
+  return String(value || "").toLowerCase() === "light" ? "light" : "dark";
+}
 
 export function normalizeVoiceLockStrictness(value) {
   const s = String(value || "").toLowerCase();
@@ -50,6 +56,7 @@ export async function getConfig() {
     ...stored,
   };
   merged.sleepTimeoutSec = clampSleepTimeoutSec(merged.sleepTimeoutSec);
+  merged.theme = normalizeTheme(merged.theme);
   merged.voiceLockEnabled = Boolean(merged.voiceLockEnabled);
   merged.voiceLockStrictness = normalizeVoiceLockStrictness(merged.voiceLockStrictness);
   merged.voiceProfile =
@@ -63,6 +70,8 @@ export async function saveConfig(patch = {}) {
     if (Object.prototype.hasOwnProperty.call(patch, key)) {
       if (key === "voiceLockStrictness") {
         next[key] = normalizeVoiceLockStrictness(patch[key]);
+      } else if (key === "theme") {
+        next[key] = normalizeTheme(patch[key]);
       } else if (key === "voiceLockEnabled") {
         next[key] = Boolean(patch[key]);
       } else {

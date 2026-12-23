@@ -15,7 +15,15 @@ import {
   getStrictnessThreshold,
   verifyUtterance,
 } from "../voice/speaker_verifier.js";
-import { FRAME_SAMPLES, PreLlmVoiceLockGate, VadGate, WakeStandbyGate } from "../voice/vad_gate.js";
+import {
+  DEFAULT_WAKE_VERIFY_HOLD_MS,
+  DEFAULT_WAKE_VERIFY_MAX_WAIT_MS,
+  FRAME_SAMPLES,
+  PreLlmVoiceLockGate,
+  VadGate,
+  WakeStandbyGate,
+  prepareWakeFlushFrames,
+} from "../voice/vad_gate.js";
 import {
   SessionState,
   TurnAudioHoldGate,
@@ -568,9 +576,10 @@ test("LISTENING and SLEEPING parity: calibrated threshold, Float32 onset-only ve
   let t = 0;
   const vadListen = new VadGate({ threshold: 0.015, timeFn: () => t });
   vadListen.applyVoiceProfile(profile);
-  // Regression check: LISTENING threshold must NOT remain clamped at static 0.015
-  assert.equal(vadListen.threshold, vadListen.wakeThreshold);
-  assert.ok(vadListen.threshold <= 0.006, `Expected LISTENING threshold <= 0.006, got ${vadListen.threshold}`);
+  // Regression check: LISTENING threshold >= 0.003 (<= 0.006) while SLEEPING wakeThreshold >= 0.0032
+  assert.ok(vadListen.threshold >= 0.003 && vadListen.threshold <= 0.006, `Expected LISTENING threshold in [0.003, 0.006], got ${vadListen.threshold}`);
+  assert.ok(vadListen.wakeThreshold >= 0.0032, `Expected SLEEPING wakeThreshold >= 0.0032, got ${vadListen.wakeThreshold}`);
+  assert.ok(vadListen.wakeThreshold >= vadListen.threshold);
 
   let listenSawFloat32 = false;
   let listenVerifyCount = 0;
@@ -893,7 +902,10 @@ test("extension invariants: 35 tools, debugger permission, autoGainControl off, 
   assert.ok(offscreenSrc.includes("muted_standby"));
   assert.ok(offscreenSrc.includes("SessionState.SLEEPING ||"));
   assert.ok(offscreenSrc.includes("workletSinkGain"));
-  assert.ok(offscreenSrc.includes("mode=SLEEPING sampleRate=16000"));
+  assert.ok(offscreenSrc.includes("POST_SLEEP_ECHO_COOLDOWN_MS = 350"));
+  assert.ok(offscreenSrc.includes("vadGate.micResumeAt = Date.now() + POST_SLEEP_ECHO_COOLDOWN_MS"));
+  assert.ok(offscreenSrc.includes("voice_lock_no_profile"));
+  assert.ok(offscreenSrc.includes("lockActive: Boolean(wakeOut.lockActive)"));
   assert.ok(offscreenSrc.includes("pendingWakeFrames"));
   assert.ok(offscreenSrc.includes("MAX_WAKE_QUEUE_FRAMES = 250"));
   assert.ok(offscreenSrc.includes("awaitingConfirmationReply"));
@@ -935,4 +947,187 @@ test("extension invariants: 35 tools, debugger permission, autoGainControl off, 
   assert.ok(!setupHtml.includes('id="voice-auto-wake"'));
   assert.ok(setupHtml.includes('id="show-overlay"'));
   assert.ok(setupHtml.includes('id="cdp-btn"'));
+});
+
+test("SLEEPING false-wake fix: post-sleep cooldown, fail-closed missing profile, hum gate, short noise rejection", () => {
+  // 1. Fail-closed when voiceLockEnabled === true && voiceProfile === null
+  const vadNoProfile = new VadGate({ threshold: 0.015 });
+  const lockNoProfile = new PreLlmVoiceLockGate({ enabled: true, strictness: "balanced", voiceProfile: null });
+  const gateNoProfile = new WakeStandbyGate({ vadGate: vadNoProfile, voiceLockGate: lockNoProfile });
+  const loudSpeech = floatToInt16Frames(
+    makeSyntheticVoice({ f0Hz: 130, formants: [500, 1500, 2500], durationSec: 0.6, amplitude: 0.08 })
+  );
+  let warnedOnce = 0;
+  for (const f of loudSpeech) {
+    const out = gateNoProfile.process(f);
+    assert.equal(out.action, "drop", "Must fail closed (never open-VAD wake) when Voice Lock is ON with no profile");
+    assert.equal(out.result?.reason, "voice_lock_no_profile");
+    if (out.warnMissingProfile) warnedOnce += 1;
+  }
+  assert.equal(warnedOnce, 1, "Warning must be throttled to once per sleep cycle");
+
+  // 2. Low-level room hum (~0.0018 RMS on 0.0007 noise floor) must NOT trip wakeThreshold (0.0032 floor) or LISTENING threshold (0.0030 floor)
+  const vadHum = new VadGate({ threshold: 0.015 });
+  vadHum.applyVoiceProfile({ noiseFloorRms: 0.0007, recommendedRmsThreshold: 0.0015 });
+  assert.ok(vadHum.threshold >= 0.003, `Expected LISTENING threshold >= 0.003, got ${vadHum.threshold}`);
+  assert.ok(vadHum.wakeThreshold >= 0.0032, `Expected wakeThreshold >= 0.0032, got ${vadHum.wakeThreshold}`);
+  assert.equal(vadHum.wakeConsecutiveFrames, 3, "Expected 3 consecutive frames (~96 ms) for fast wake onset");
+  const humFrames = floatToInt16Frames(scaleToRms(makeWhiteNoise(0.8, 1.0, 404), 0.0018));
+  for (const f of humFrames) {
+    assert.equal(vadHum.processWakeFrame(f).wakeTriggered, false);
+  }
+
+  // 3. Post-sleep echo cooldown (micResumeAt) blocks frames immediately after reset
+  let nowMs = 1000;
+  const vadCooldown = new VadGate({ threshold: 0.015, timeFn: () => nowMs });
+  vadCooldown.applyVoiceProfile({ noiseFloorRms: 0.0007, recommendedRmsThreshold: 0.004 });
+  vadCooldown.resetAll(nowMs);
+  vadCooldown.micResumeAt = nowMs + 350;
+  for (const f of loudSpeech.slice(0, 6)) {
+    nowMs += 32; // 192 ms < 350 ms cooldown
+    assert.equal(vadCooldown.processWakeFrame(f, nowMs).wakeTriggered, false);
+  }
+
+  // 4. Short 2-3 frame / unpitched clips are rejected during wake verification (requireMinVoicedFrames: 4, requirePitch: true)
+  const enrolled = enrollVoiceProfile({
+    noisePcm: scaleToRms(makeWhiteNoise(2.0, 1.0, 12), 0.0007),
+    speechSamples: [
+      makeSyntheticVoice({ f0Hz: 130, formants: [500, 1500, 2500], durationSec: 1.2, amplitude: 0.06 }),
+      makeSyntheticVoice({ f0Hz: 132, formants: [520, 1480, 2520], durationSec: 1.2, amplitude: 0.06 }),
+      makeSyntheticVoice({ f0Hz: 128, formants: [490, 1510, 2490], durationSec: 1.2, amplitude: 0.06 }),
+    ],
+  });
+  assert.equal(enrolled.ok, true);
+  const shortClick = makeSyntheticVoice({ f0Hz: 130, formants: [500, 1500, 2500], durationSec: 0.048, amplitude: 0.06 }); // ~2 frames
+  const shortRes = verifyUtterance(shortClick, enrolled.voiceProfile, {
+    strictness: "balanced",
+    requireMinVoicedFrames: 4,
+    requirePitch: true,
+  });
+  assert.equal(shortRes.accepted, false);
+  assert.equal(shortRes.reason, "too_few_voiced_frames");
+
+  // 5. Valid Voice A (4+ voiced frames) still wakes cleanly, while Voice B is rejected
+  const vadValid = new VadGate({ threshold: 0.015 });
+  vadValid.applyVoiceProfile(enrolled.voiceProfile);
+  const lockValid = new PreLlmVoiceLockGate({
+    enabled: true,
+    strictness: "balanced",
+    voiceProfile: enrolled.voiceProfile,
+  });
+  const gateValid = new WakeStandbyGate({ vadGate: vadValid, voiceLockGate: lockValid });
+  const voiceBFrames = floatToInt16Frames(
+    makeSyntheticVoice({ f0Hz: 245, formants: [750, 2100, 3100], durationSec: 1.0, amplitude: 0.08 })
+  );
+  let bWoke = false;
+  for (const f of voiceBFrames) {
+    if (gateValid.process(f).action === "wake") bWoke = true;
+  }
+  assert.equal(bWoke, false, "Voice B must be rejected during SLEEPING wake");
+
+  gateValid.reset();
+  vadValid.resetAll();
+  const voiceAFrames = floatToInt16Frames(
+    makeSyntheticVoice({ f0Hz: 130, formants: [500, 1500, 2500], durationSec: 1.0, amplitude: 0.08 })
+  );
+  let aWakeOut = null;
+  for (const f of voiceAFrames) {
+    const out = gateValid.process(f);
+    if (out.action === "wake") {
+      aWakeOut = out;
+      break;
+    }
+  }
+  assert.ok(aWakeOut, "Valid Voice A speech must wake cleanly from SLEEPING");
+  assert.ok(aWakeOut.bufferedFrames.length >= 4);
+  assert.equal(aWakeOut.lockActive, true);
+});
+
+test("3-part wake latency fix: incremental early wake, speculative pre-connect guards, noise floor, smart flush", async () => {
+  assert.equal(DEFAULT_WAKE_VERIFY_HOLD_MS, 320);
+  assert.equal(DEFAULT_WAKE_VERIFY_MAX_WAIT_MS, 950);
+
+  // 1. Incremental re-check wakes early (~384-512 ms) without stalling to maxWaitMs (950 ms)
+  const enrolled = enrollVoiceProfile({
+    noisePcm: scaleToRms(makeWhiteNoise(2.0, 1.0, 55), 0.0007),
+    speechSamples: [
+      makeSyntheticVoice({ f0Hz: 130, formants: [500, 1500, 2500], durationSec: 1.2, amplitude: 0.06 }),
+      makeSyntheticVoice({ f0Hz: 132, formants: [520, 1480, 2520], durationSec: 1.2, amplitude: 0.06 }),
+      makeSyntheticVoice({ f0Hz: 128, formants: [490, 1510, 2490], durationSec: 1.2, amplitude: 0.06 }),
+    ],
+  });
+  const vadFast = new VadGate({ threshold: 0.015 });
+  vadFast.applyVoiceProfile(enrolled.voiceProfile);
+  const lockFast = new PreLlmVoiceLockGate({
+    enabled: true,
+    strictness: "balanced",
+    voiceProfile: enrolled.voiceProfile,
+  });
+  let checkCount = 0;
+  const gateFast = new WakeStandbyGate({
+    vadGate: vadFast,
+    voiceLockGate: lockFast,
+    holdMs: 320,
+    maxWaitMs: 950,
+    recheckIntervalFrames: 2,
+    verifyFn: (chunks, vp, opts) => {
+      checkCount += 1;
+      // Simulate first check still accumulating voiced frames, second check passing
+      if (checkCount === 1) {
+        return { accepted: false, reason: "too_few_voiced_frames", voicedFrames: 3, peakRms: 0.01, mfccScore: 0, f0Score: 0, score: 0, threshold: 76 };
+      }
+      return verifyUtterance(chunks, vp, opts);
+    },
+  });
+  const speechFrames = floatToInt16Frames(
+    makeSyntheticVoice({ f0Hz: 130, formants: [500, 1500, 2500], durationSec: 1.0, amplitude: 0.06 })
+  );
+  let wokeAtFrame = -1;
+  for (let i = 0; i < speechFrames.length; i += 1) {
+    const out = gateFast.process(speechFrames[i]);
+    if (out.action === "wake") {
+      wokeAtFrame = i + 1;
+      break;
+    }
+  }
+  assert.ok(wokeAtFrame > 0 && wokeAtFrame <= 16, `Expected early wake <= 16 frames (~512 ms), got ${wokeAtFrame}`);
+  assert.equal(checkCount, 2, "Expected incremental re-check 2 frames after first check");
+
+  // 2. Active LISTENING threshold >= 0.003 ignores 0.0015-0.002 room noise
+  const vadQuiet = new VadGate({ threshold: 0.015 });
+  vadQuiet.applyVoiceProfile({ noiseFloorRms: 0.0007, recommendedRmsThreshold: 0.0015 });
+  assert.ok(vadQuiet.threshold >= 0.003);
+  const quietNoise = floatToInt16Frames(scaleToRms(makeWhiteNoise(0.5, 1.0, 91), 0.0019));
+  for (const f of quietNoise) {
+    assert.equal(vadQuiet.processFrame(f).isSpeech, false);
+  }
+
+  // 3. prepareWakeFlushFrames: trims excess trailing silence & conditionally sends audioStreamEnd
+  const speechF = floatToInt16Frames(
+    makeSyntheticVoice({ f0Hz: 130, formants: [500, 1500, 2500], durationSec: 0.256, amplitude: 0.06 })
+  );
+  const quietF = floatToInt16Frames(scaleToRms(makeWhiteNoise(0.512, 1.0, 92), 0.0005)); // 16 quiet frames
+
+  const finishedFlush = prepareWakeFlushFrames([...speechF, ...quietF], 0.003, {
+    maxTrailingSilenceFrames: 8,
+    inspectTailFrames: 8,
+  });
+  assert.equal(finishedFlush.shouldSendStreamEnd, true, "Should send audioStreamEnd when tail is quiet");
+  assert.equal(finishedFlush.trimmedCount, 8, "Should trim 16 quiet tail frames down to 8");
+  assert.equal(finishedFlush.frames.length, speechF.length + 8);
+
+  const midSpeechFlush = prepareWakeFlushFrames([...quietF.slice(0, 4), ...speechF], 0.003, {
+    maxTrailingSilenceFrames: 8,
+    inspectTailFrames: 8,
+  });
+  assert.equal(midSpeechFlush.shouldSendStreamEnd, false, "Must NOT send audioStreamEnd while user is mid-sentence");
+  assert.equal(midSpeechFlush.trimmedCount, 0);
+
+  // 4. Speculative pre-connect zero-leak & cooldown guards in offscreen.js
+  const offscreenSrc = await readFile(path.join(EXT_ROOT, "offscreen.js"), "utf8");
+  assert.ok(offscreenSrc.includes("SPECULATIVE_COOLDOWN_MS = 2000"));
+  assert.ok(offscreenSrc.includes("speculativeActive"));
+  assert.ok(offscreenSrc.includes("speculativeSetupReady"));
+  assert.ok(offscreenSrc.includes("Aborted speculative pre-connect (rejected)"));
+  assert.ok(offscreenSrc.includes("prepareWakeFlushFrames"));
 });

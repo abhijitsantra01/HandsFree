@@ -446,8 +446,16 @@ export function getStrictnessThreshold(strictness = "balanced") {
   return STRICTNESS_THRESHOLDS[key] ?? STRICTNESS_THRESHOLDS.balanced;
 }
 
-export function verifyUtterance(pcmChunks, voiceProfile, { strictness = "balanced" } = {}) {
+export function verifyUtterance(
+  pcmChunks,
+  voiceProfile,
+  { strictness = "balanced", requireMinVoicedFrames = null, requirePitch = false } = {}
+) {
   const threshold = getStrictnessThreshold(strictness);
+  const minVoicedFrames =
+    requireMinVoicedFrames !== null && Number.isFinite(Number(requireMinVoicedFrames))
+      ? Math.max(1, Number(requireMinVoicedFrames))
+      : MIN_VERIFY_VOICED_FRAMES;
   if (
     !voiceProfile ||
     !Array.isArray(voiceProfile.mfccMean) ||
@@ -523,7 +531,7 @@ export function verifyUtterance(pcmChunks, voiceProfile, { strictness = "balance
     );
   }
 
-  if (voiced.length < MIN_VERIFY_VOICED_FRAMES) {
+  if (voiced.length < minVoicedFrames) {
     return {
       accepted: false,
       score: 0,
@@ -533,7 +541,7 @@ export function verifyUtterance(pcmChunks, voiceProfile, { strictness = "balance
       medianF0: 0,
       peakRms: round(utterancePeakRms, 5),
       threshold,
-      reason: "non_speech_noise",
+      reason: voiced.length === 0 ? "non_speech_noise" : "too_few_voiced_frames",
     };
   }
 
@@ -573,8 +581,9 @@ export function verifyUtterance(pcmChunks, voiceProfile, { strictness = "balance
   // 2. Pitch (F0) compatibility across enrolled [f0Min * 0.9, f0Max * 1.1] band
   const f0Min = Number(voiceProfile.f0Min) || Number(voiceProfile.f0Median) || 0;
   const f0Max = Number(voiceProfile.f0Max) || Number(voiceProfile.f0Median) || 0;
-  let f0Score = 50;
-  if (f0Min > 0 && f0Max > 0 && medianF0 > 0) {
+  const hasPitchEvidence = f0Min > 0 && f0Max > 0 && medianF0 > 0;
+  let f0Score = requirePitch && !hasPitchEvidence ? 0 : 50;
+  if (hasPitchEvidence) {
     const lo = f0Min * 0.9;
     const hi = f0Max * 1.1;
     if (medianF0 >= lo && medianF0 <= hi) {
@@ -590,11 +599,17 @@ export function verifyUtterance(pcmChunks, voiceProfile, { strictness = "balance
   const mfccWeight = voiced.length < 4 ? 0.8 : 0.72;
   const f0Weight = voiced.length < 4 ? 0.2 : 0.28;
   let score = Math.round(mfccWeight * mfccScore + f0Weight * f0Score);
-  // Pitch-mismatch cap: prevent a strongly different-pitched speaker from passing balanced/strict on MFCC alone.
-  if (voiced.length >= 4 && f0Score < 25) {
+  // Pitch-mismatch cap: prevent a strongly different-pitched or unpitched wake clip from passing on MFCC alone.
+  const pitchCapped = (voiced.length >= 4 || requirePitch) && f0Score < 25;
+  if (pitchCapped) {
     score = Math.min(score, 68);
   }
   const accepted = score >= threshold;
+  const rejectReason = pitchCapped
+    ? "pitch_mismatch"
+    : requirePitch
+      ? "score_below_threshold"
+      : "voice_mismatch";
   return {
     accepted,
     score,
@@ -604,6 +619,6 @@ export function verifyUtterance(pcmChunks, voiceProfile, { strictness = "balance
     medianF0: round(medianF0, 1),
     peakRms: round(utterancePeakRms, 5),
     threshold,
-    reason: accepted ? "accepted" : "voice_mismatch",
+    reason: accepted ? "accepted" : rejectReason,
   };
 }

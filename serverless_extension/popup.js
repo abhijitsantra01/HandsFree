@@ -1,4 +1,8 @@
-import { getConfig } from "./core/config.js";
+import { getConfig, normalizeTheme } from "./core/config.js";
+
+function applyTheme(theme) {
+  document.documentElement.dataset.theme = normalizeTheme(theme);
+}
 
 const statusBadgeEl = document.getElementById("status-badge");
 const setupBannerEl = document.getElementById("setup-banner");
@@ -10,6 +14,7 @@ const confirmYesBtn = document.getElementById("confirm-yes-btn");
 const confirmNoBtn = document.getElementById("confirm-no-btn");
 const voiceToggleBtn = document.getElementById("voice-toggle-btn");
 const muteBtn = document.getElementById("mute-btn");
+const muteLabelEl = document.getElementById("mute-label");
 const activeJobRowEl = document.getElementById("active-job-row");
 const stopJobBtn = document.getElementById("stop-job-btn");
 const errorLineEl = document.getElementById("error-line");
@@ -38,6 +43,7 @@ function isVoiceActive(state) {
 async function refreshAll() {
   try {
     const cfg = await getConfig();
+    applyTheme(cfg.theme);
     const missingSetup = !String(cfg.geminiApiKey || "").trim() || !cfg.micGranted;
     setupBannerEl.classList.toggle("hidden", !missingSetup);
     quietModeToggle.checked = cfg.responseMode !== "normal";
@@ -60,11 +66,17 @@ async function refreshAll() {
       statusBadgeEl.className = `badge ${badgeKey}`;
 
       standbyBannerEl.classList.toggle("hidden", currentVoiceState !== "standby");
-      voiceToggleBtn.textContent = isVoiceActive(currentVoiceState)
-        ? "Stop"
-        : "Start Listening";
-      muteBtn.textContent = vs.muted ? "Unmute" : "Mute";
-      muteBtn.disabled = !isVoiceActive(currentVoiceState);
+      const active = isVoiceActive(currentVoiceState);
+      voiceToggleBtn.textContent = active ? "Stop" : "Start Listening";
+      voiceToggleBtn.dataset.state = badgeKey;
+      voiceToggleBtn.dataset.active = active ? "true" : "false";
+      if (muteLabelEl) {
+        muteLabelEl.textContent = vs.muted ? "Unmute" : "Mute";
+      } else {
+        muteBtn.textContent = vs.muted ? "Unmute" : "Mute";
+      }
+      muteBtn.dataset.muted = vs.muted ? "true" : "false";
+      muteBtn.disabled = !active;
 
       if (vs.error && currentVoiceState === "error") {
         errorLineEl.textContent = vs.error;
@@ -203,6 +215,15 @@ workerClearBtn.addEventListener("click", async () => {
   lastWorkerOutput = "";
   workerBannerEl.classList.add("hidden");
 });
+
+if (typeof chrome !== "undefined" && chrome.storage?.onChanged) {
+  chrome.storage.onChanged.addListener((changes, areaName) => {
+    if (areaName !== "local") return;
+    if (changes.theme) {
+      applyTheme(changes.theme.newValue);
+    }
+  });
+}
 
 chrome.runtime.onMessage.addListener((message) => {
   if (message?.type === "OFFSCREEN_STATUS") {

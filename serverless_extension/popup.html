@@ -4,243 +4,61 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>HandsFree</title>
-    <style>
-      :root {
-        color-scheme: dark;
-        --bg: #0f1117;
-        --card: #171b24;
-        --border: #262d3d;
-        --text: #eef2f9;
-        --muted: #8b97ae;
-        --accent: #7c5cff;
-        --accent-hover: #8f72ff;
-        --ok: #2ecc71;
-        --warn: #f1c40f;
-        --err: #ff6b6b;
-        --info: #60a5fa;
-      }
-      * { box-sizing: border-box; }
-      body {
-        margin: 0;
-        padding: 16px;
-        width: 300px;
-        background: var(--bg);
-        color: var(--text);
-        font: 13px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      }
-      header {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        margin-bottom: 14px;
-      }
-      h1 {
-        font-size: 15px;
-        margin: 0;
-        font-weight: 650;
-        letter-spacing: -0.01em;
-      }
-      .badge {
-        font-size: 10px;
-        letter-spacing: 0.05em;
-        font-weight: 700;
-        padding: 3px 9px;
-        border-radius: 999px;
-        background: rgba(139, 151, 174, 0.14);
-        color: var(--muted);
-        border: 1px solid rgba(139, 151, 174, 0.3);
-      }
-      .badge.listening { background: rgba(46, 204, 113, 0.15); color: var(--ok); border-color: rgba(46, 204, 113, 0.45); }
-      .badge.connecting, .badge.reconnecting, .badge.standby { background: rgba(59, 130, 246, 0.15); color: var(--info); border-color: rgba(59, 130, 246, 0.45); }
-      .badge.muted, .badge.sleeping { background: rgba(241, 196, 15, 0.15); color: var(--warn); border-color: rgba(241, 196, 15, 0.45); }
-      .badge.error { background: rgba(231, 76, 60, 0.18); color: var(--err); border-color: rgba(231, 76, 60, 0.5); }
-
-      .banner {
-        border-radius: 10px;
-        padding: 10px 12px;
-        margin-bottom: 12px;
-        font-size: 12px;
-        border: 1px solid var(--border);
-        background: var(--card);
-      }
-      .banner.warn { border-color: rgba(241, 196, 15, 0.4); background: rgba(241, 196, 15, 0.08); color: #f7dc6f; }
-      .banner.info { border-color: rgba(59, 130, 246, 0.4); background: rgba(59, 130, 246, 0.1); color: #93c5fd; }
-      .banner.confirm { border-color: rgba(231, 76, 60, 0.45); background: rgba(231, 76, 60, 0.1); color: #fca5a5; }
-      .banner .banner-actions { display: flex; gap: 6px; margin-top: 8px; }
-      .hidden { display: none !important; }
-
-      .btn-row {
-        display: flex;
-        gap: 8px;
-        margin-bottom: 12px;
-      }
-      button {
-        width: 100%;
-        padding: 9px 12px;
-        border-radius: 9px;
-        border: 1px solid rgba(124, 92, 255, 0.5);
-        background: var(--accent);
-        color: #fff;
-        font-weight: 600;
-        font-size: 12.5px;
-        cursor: pointer;
-        transition: background 0.15s ease, opacity 0.15s ease;
-      }
-      button:hover { background: var(--accent-hover); }
-      button.secondary {
-        background: #202634;
-        border-color: var(--border);
-        color: var(--text);
-      }
-      button.secondary:hover { background: #283042; }
-      button.danger {
-        background: rgba(231, 76, 60, 0.2);
-        border-color: rgba(231, 76, 60, 0.45);
-        color: #fecaca;
-      }
-      button:disabled { opacity: 0.5; cursor: default; }
-
-      .error-line {
-        font-size: 11.5px;
-        color: var(--err);
-        margin: -4px 0 10px;
-      }
-
-      .card {
-        background: var(--card);
-        border: 1px solid var(--border);
-        border-radius: 12px;
-        padding: 4px 12px;
-        margin-bottom: 12px;
-      }
-      .toggle-row {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        padding: 10px 0;
-        cursor: pointer;
-        user-select: none;
-      }
-      .toggle-row + .toggle-row {
-        border-top: 1px solid rgba(255, 255, 255, 0.06);
-      }
-      .toggle-label {
-        font-size: 13px;
-        font-weight: 500;
-        color: var(--text);
-      }
-
-      /* Smooth Pill Toggle Switch */
-      .switch {
-        position: relative;
-        display: inline-block;
-        width: 38px;
-        height: 22px;
-        flex-shrink: 0;
-      }
-      .switch input {
-        opacity: 0;
-        width: 0;
-        height: 0;
-        position: absolute;
-      }
-      .slider {
-        position: absolute;
-        inset: 0;
-        background: #2b3345;
-        border: 1px solid #394359;
-        border-radius: 999px;
-        transition: background 0.18s ease, border-color 0.18s ease;
-      }
-      .slider::before {
-        content: "";
-        position: absolute;
-        width: 16px;
-        height: 16px;
-        left: 2px;
-        top: 2px;
-        border-radius: 50%;
-        background: #cbd5e1;
-        transition: transform 0.18s ease, background 0.18s ease;
-      }
-      .switch input:checked + .slider {
-        background: var(--accent);
-        border-color: var(--accent);
-      }
-      .switch input:checked + .slider::before {
-        transform: translateX(16px);
-        background: #ffffff;
-      }
-      .switch input:focus-visible + .slider {
-        box-shadow: 0 0 0 2px rgba(124, 92, 255, 0.45);
-      }
-
-      footer {
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        font-size: 11.5px;
-        color: var(--muted);
-        padding-top: 2px;
-      }
-      .link-btn {
-        background: none;
-        border: none;
-        color: #a792ff;
-        padding: 0;
-        width: auto;
-        font-size: 11.5px;
-        font-weight: 600;
-        cursor: pointer;
-      }
-      .link-btn:hover { background: none; text-decoration: underline; }
-    </style>
+    <link rel="stylesheet" href="styles.css" />
   </head>
-  <body>
-    <header>
-      <h1>HandsFree</h1>
+  <body class="popup-page">
+    <header class="popup-header">
+      <h1 class="popup-wordmark">HandsFree</h1>
       <span class="badge idle" id="status-badge">IDLE</span>
     </header>
 
     <div id="setup-banner" class="banner warn hidden">
       <div>Add your API key and allow microphone access to start.</div>
       <div class="banner-actions">
-        <button id="banner-setup-btn" type="button">Open Setup</button>
+        <button id="banner-setup-btn" class="primary" type="button">Open Setup</button>
       </div>
     </div>
 
     <div id="standby-banner" class="banner info hidden">
-      Paused — press <strong>Start</strong> or <strong>Alt+Shift+S</strong>.
+      Paused — press <strong>Start</strong> or <kbd>Alt+Shift+S</kbd>.
     </div>
 
     <div id="confirm-card" class="banner confirm hidden">
       <div id="confirm-text">Confirm this action?</div>
       <div class="banner-actions">
-        <button id="confirm-yes-btn" type="button">Confirm</button>
+        <button id="confirm-yes-btn" class="primary" type="button">Confirm</button>
         <button id="confirm-no-btn" class="danger" type="button">Cancel</button>
       </div>
     </div>
 
-    <div id="worker-result-banner" class="banner info hidden" style="display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px;">
+    <div id="worker-result-banner" class="banner info worker-banner hidden">
       <span>Last output ready</span>
-      <span style="display: flex; gap: 6px;">
-        <button id="worker-copy-btn" type="button" style="width: auto; padding: 4px 9px; font-size: 11px;">Copy</button>
-        <button id="worker-clear-btn" class="secondary" type="button" style="width: auto; padding: 4px 8px; font-size: 11px;">Clear</button>
+      <span class="worker-actions">
+        <button id="worker-copy-btn" class="btn-sm primary" type="button">Copy</button>
+        <button id="worker-clear-btn" class="btn-sm secondary" type="button">Clear</button>
       </span>
     </div>
 
     <div class="btn-row">
-      <button id="voice-toggle-btn" type="button">Start Listening</button>
-      <button id="mute-btn" class="secondary" type="button" style="max-width: 84px;">Mute</button>
+      <button id="voice-toggle-btn" class="primary primary-cta" data-state="idle" data-active="false" type="button">Start Listening</button>
+      <button id="mute-btn" class="secondary mute-cta" data-muted="false" type="button">
+        <svg class="icon" id="mute-icon" viewBox="0 0 16 16" aria-hidden="true">
+          <rect x="5.5" y="1.75" width="5" height="8" rx="2.5"></rect>
+          <path d="M3.25 7.5a4.75 4.75 0 0 0 9.5 0"></path>
+          <path d="M8 12.25v2"></path>
+          <path d="M5.75 14.25h4.5"></path>
+        </svg>
+        <span id="mute-label">Mute</span>
+      </button>
     </div>
 
     <div id="active-job-row" class="btn-row hidden">
-      <button id="stop-job-btn" class="danger" type="button">Stop Active Task</button>
+      <button id="stop-job-btn" class="danger full-cta" type="button">Stop Active Task</button>
     </div>
 
     <div id="error-line" class="error-line hidden"></div>
 
-    <div class="card">
+    <div class="popup-toggles">
       <label class="toggle-row" for="quiet-mode-toggle">
         <span class="toggle-label">Quiet Mode</span>
         <span class="switch">
@@ -256,9 +74,9 @@
         </span>
       </label>
       <label class="toggle-row" for="voice-lock-toggle">
-        <span class="toggle-label" style="display: flex; align-items: center; gap: 6px;">
-          <span>Voice Lock</span>
-          <button id="train-voice-link" class="link-btn hidden" type="button">Train</button>
+        <span class="toggle-label-wrap">
+          <span class="toggle-label">Voice Lock</span>
+          <button id="train-voice-link" class="train-chip hidden" type="button">Train</button>
         </span>
         <span class="switch">
           <input id="voice-lock-toggle" type="checkbox" />
@@ -267,9 +85,15 @@
       </label>
     </div>
 
-    <footer>
-      <span id="shortcut-hint">Alt+Shift+S</span>
-      <button id="open-setup-link" class="link-btn" type="button">Settings</button>
+    <footer class="popup-footer">
+      <kbd id="shortcut-hint">Alt+Shift+S</kbd>
+      <button id="open-setup-link" class="link-btn" type="button">
+        <svg class="icon icon-24" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"></path>
+          <circle cx="12" cy="12" r="3"></circle>
+        </svg>
+        <span>Settings</span>
+      </button>
     </footer>
 
     <script type="module" src="popup.js"></script>

@@ -2,6 +2,7 @@ import {
   DEFAULT_CONFIG,
   clampSleepTimeoutSec,
   getConfig,
+  normalizeTheme,
   normalizeVoiceLockStrictness,
   resetConfig,
   saveConfig,
@@ -22,6 +23,7 @@ const responseModeSelect = document.getElementById("response-mode");
 const voiceResponseInput = document.getElementById("voice-response-enabled");
 const allowInterruptionInput = document.getElementById("allow-interruption");
 const showOverlayInput = document.getElementById("show-overlay");
+const lightModeToggle = document.getElementById("light-mode-toggle");
 const workerPrimaryInput = document.getElementById("worker-primary-model");
 const workerFallbackInput = document.getElementById("worker-fallback-model");
 const workerThinkingSelect = document.getElementById("worker-thinking-level");
@@ -203,6 +205,14 @@ async function captureAudioSegments(segments, onProgress) {
   return results;
 }
 
+function applyTheme(theme) {
+  const normalized = normalizeTheme(theme);
+  document.documentElement.dataset.theme = normalized;
+  if (lightModeToggle) {
+    lightModeToggle.checked = normalized === "light";
+  }
+}
+
 function setPill(el, text, cls) {
   el.textContent = text;
   el.className = `pill ${cls}`;
@@ -219,6 +229,7 @@ async function syncConfigUi() {
   voiceResponseInput.checked = cfg.voiceResponseEnabled !== false;
   allowInterruptionInput.checked = cfg.allowInterruption !== false;
   showOverlayInput.checked = cfg.showOverlay !== false;
+  applyTheme(cfg.theme);
   workerPrimaryInput.value = cfg.workerPrimaryModel || DEFAULT_CONFIG.workerPrimaryModel;
   workerFallbackInput.value = cfg.workerFallbackModel || DEFAULT_CONFIG.workerFallbackModel;
   workerThinkingSelect.value = cfg.workerThinkingLevel || DEFAULT_CONFIG.workerThinkingLevel;
@@ -295,6 +306,7 @@ saveBtn.addEventListener("click", async () => {
     voiceResponseEnabled: Boolean(voiceResponseInput.checked),
     allowInterruption: Boolean(allowInterruptionInput.checked),
     showOverlay: Boolean(showOverlayInput.checked),
+    theme: lightModeToggle?.checked ? "light" : "dark",
     workerPrimaryModel: workerPrimaryInput.value.trim() || DEFAULT_CONFIG.workerPrimaryModel,
     workerFallbackModel: workerFallbackInput.value.trim() || DEFAULT_CONFIG.workerFallbackModel,
     workerThinkingLevel: workerThinkingSelect.value || DEFAULT_CONFIG.workerThinkingLevel,
@@ -480,9 +492,20 @@ cdpBtn.addEventListener("click", async () => {
   await syncCdpUi();
 });
 
+if (lightModeToggle) {
+  lightModeToggle.addEventListener("change", async () => {
+    const theme = lightModeToggle.checked ? "light" : "dark";
+    applyTheme(theme);
+    await saveConfig({ theme });
+  });
+}
+
 if (typeof chrome !== "undefined" && chrome.storage?.onChanged) {
   chrome.storage.onChanged.addListener((changes, areaName) => {
     if (areaName !== "local") return;
+    if (changes.theme) {
+      applyTheme(changes.theme.newValue);
+    }
     if (changes.voiceResponseEnabled) {
       voiceResponseInput.checked = changes.voiceResponseEnabled.newValue !== false;
     }

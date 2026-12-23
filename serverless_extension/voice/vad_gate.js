@@ -10,12 +10,15 @@ export const FRAME_SAMPLES = 512; // 32 ms @ 16 kHz
 export const FRAME_DURATION_MS = (FRAME_SAMPLES / SAMPLE_RATE) * 1000; // 32 ms
 export const DEFAULT_VERIFY_HOLD_MS = 550;
 export const DEFAULT_VERIFY_MAX_WAIT_MS = 1800;
+export const DEFAULT_WAKE_VERIFY_HOLD_MS = 320;
+export const DEFAULT_WAKE_VERIFY_MAX_WAIT_MS = 950;
+export const DEFAULT_WAKE_RECHECK_INTERVAL_FRAMES = 2; // ~64 ms incremental re-check
 export const DEFAULT_BARGE_IN_VERIFY_HOLD_MS = 320;
 export const PRE_ROLL_FRAMES = 16; // 16 * 32 ms = 512 ms
 export const DEFAULT_PLAYBACK_TAIL_MS = 120;
 export const DEFAULT_RMS_THRESHOLD = 0.015;
 export const DEFAULT_HANGOVER_MS = 380;
-export const DEFAULT_WAKE_CONSECUTIVE_FRAMES = 3; // ~96 ms sustained speech prevents click/thump false wakes
+export const DEFAULT_WAKE_CONSECUTIVE_FRAMES = 3; // ~96 ms sustained speech for fast wake onset
 export const DEFAULT_BARGE_IN_MULTIPLIER = 2.1;
 export const DEFAULT_BARGE_IN_CONSECUTIVE_FRAMES = 3; // ~96 ms sustained loud speech
 
@@ -102,9 +105,13 @@ export class VadGate {
       const calibrated =
         !hasNoiseFloor && hasRec && effectiveRec > this.baseThreshold
           ? effectiveRec
-          : Math.max(noiseFloor * 2.2, Math.min(effectiveRec, 0.006));
+          : Math.max(noiseFloor * 3.0, Math.min(effectiveRec, 0.006), 0.003);
+      const wakeCalibrated =
+        !hasNoiseFloor && hasRec && effectiveRec > this.baseWakeThreshold
+          ? effectiveRec
+          : Math.max(noiseFloor * 3.2, Math.min(effectiveRec, 0.008), 0.0032);
       this.threshold = calibrated;
-      this.wakeThreshold = calibrated;
+      this.wakeThreshold = wakeCalibrated;
     } else {
       this.threshold = this.baseThreshold;
       this.wakeThreshold = this.baseWakeThreshold;
@@ -511,18 +518,58 @@ function pcmChunkToFloat32(chunk) {
   return out;
 }
 
+export function prepareWakeFlushFrames(
+  frames,
+  threshold = DEFAULT_RMS_THRESHOLD,
+  { maxTrailingSilenceFrames = 8, inspectTailFrames = 8 } = {}
+) {
+  if (!Array.isArray(frames) || frames.length === 0) {
+    return { frames: [], shouldSendStreamEnd: false, trimmedCount: 0 };
+  }
+  const inspectStart = Math.max(0, frames.length - Math.max(1, inspectTailFrames));
+  let tailHasSpeech = false;
+  for (let i = inspectStart; i < frames.length; i += 1) {
+    if (computeInt16Rms(frames[i]) >= threshold) {
+      tailHasSpeech = true;
+      break;
+    }
+  }
+  let lastSpeechIdx = -1;
+  for (let i = frames.length - 1; i >= 0; i -= 1) {
+    if (computeInt16Rms(frames[i]) >= threshold) {
+      lastSpeechIdx = i;
+      break;
+    }
+  }
+  if (lastSpeechIdx === -1) {
+    const keepStart = Math.max(0, frames.length - Math.max(0, maxTrailingSilenceFrames));
+    return {
+      frames: frames.slice(keepStart),
+      shouldSendStreamEnd: true,
+      trimmedCount: keepStart,
+    };
+  }
+  const keepEnd = Math.min(frames.length, lastSpeechIdx + 1 + Math.max(0, maxTrailingSilenceFrames));
+  return {
+    frames: frames.slice(0, keepEnd),
+    shouldSendStreamEnd: !tailHasSpeech,
+    trimmedCount: frames.length - keepEnd,
+  };
+}
+
 /**
  * Standby wake + optional Voice Lock verifier used while SLEEPING.
- * Guarantees noise / unrecognized voices drop locally with ZERO reconnects,
- * converts Int16/ArrayBuffer frames to normalized Float32 for verifyUtterance(),
- * and preserves original Int16 frames to flush to Gemini Live upon verified wake.
+ * Runs first check at ~320 ms (10 frames), re-checks incrementally every ~64 ms
+ * (2 frames) while speech is accumulating, caps wait at ~950 ms, and guarantees
+ * noise / unrecognized voices drop locally with ZERO audio leaked.
  */
 export class WakeStandbyGate {
   constructor({
     vadGate,
     voiceLockGate = null,
-    holdMs = DEFAULT_VERIFY_HOLD_MS,
-    maxWaitMs = DEFAULT_VERIFY_MAX_WAIT_MS,
+    holdMs = DEFAULT_WAKE_VERIFY_HOLD_MS,
+    maxWaitMs = DEFAULT_WAKE_VERIFY_MAX_WAIT_MS,
+    recheckIntervalFrames = DEFAULT_WAKE_RECHECK_INTERVAL_FRAMES,
     frameDurationMs = FRAME_DURATION_MS,
     maxQueueFrames = 160,
     verifyFn = verifyUtterance,
@@ -531,6 +578,7 @@ export class WakeStandbyGate {
     this.voiceLockGate = voiceLockGate;
     this.holdMs = holdMs;
     this.maxWaitMs = maxWaitMs;
+    this.recheckIntervalFrames = Math.max(1, Number(recheckIntervalFrames) || DEFAULT_WAKE_RECHECK_INTERVAL_FRAMES);
     this.frameDurationMs = frameDurationMs;
     this.maxQueueFrames = maxQueueFrames;
     this._verifyFn = verifyFn;
@@ -543,6 +591,9 @@ export class WakeStandbyGate {
     this.verifyFrames = [];
     this.activeMs = 0;
     this.elapsedMs = 0;
+    this.framesSinceLastCheck = 0;
+    this.hasCheckedOnce = false;
+    this._warnedNoProfile = false;
   }
 
   process(pcmInt16, { manualStop = false } = {}) {
@@ -552,6 +603,24 @@ export class WakeStandbyGate {
         : pcmInt16 instanceof ArrayBuffer
           ? new Int16Array(pcmInt16)
           : pcmInt16;
+
+    // Fail-closed: if Voice Lock is explicitly ON without a trained voiceprint,
+    // NEVER fall back to open VAD during SLEEPING standby.
+    if (this.voiceLockGate && this.voiceLockGate.enabled && !this.voiceLockGate.voiceProfile) {
+      const warnMissingProfile = !this._warnedNoProfile;
+      this._warnedNoProfile = true;
+      return {
+        action: "drop",
+        bufferedFrames: [],
+        result: { accepted: false, reason: "voice_lock_no_profile", voicedFrames: 0, peakRms: 0, mfccScore: 0, f0Score: 0, score: 0, threshold: 0 },
+        verifyFrameCount: 0,
+        onsetStarted: false,
+        energy: 0,
+        lockActive: false,
+        warnMissingProfile,
+      };
+    }
+
     const lockActive = Boolean(this.voiceLockGate && this.voiceLockGate.isActive());
     if (lockActive) {
       if (this.verifying) {
@@ -562,46 +631,61 @@ export class WakeStandbyGate {
           this.activeMs += this.frameDurationMs;
         }
         this.elapsedMs += this.frameDurationMs;
-        if (this.activeMs >= this.holdMs || this.elapsedMs >= this.maxWaitMs) {
+        this.framesSinceLastCheck += 1;
+
+        const atFirstCheck = !this.hasCheckedOnce && this.elapsedMs >= this.holdMs;
+        const atRecheck = this.hasCheckedOnce && this.framesSinceLastCheck >= this.recheckIntervalFrames;
+        const atMaxWait = this.elapsedMs >= this.maxWaitMs;
+
+        if (atFirstCheck || atRecheck || atMaxWait) {
+          this.hasCheckedOnce = true;
+          this.framesSinceLastCheck = 0;
           const normalizedChunks = this.verifyFrames.map(pcmChunkToFloat32);
           const verifyFrameCount = normalizedChunks.length;
           const res = this._verifyFn(normalizedChunks, this.voiceLockGate.voiceProfile, {
             strictness: this.voiceLockGate.strictness,
+            requireMinVoicedFrames: 4,
+            requirePitch: true,
           });
           if (res?.accepted && !manualStop) {
             const bufferedFrames = this.bufferFrames.slice(-this.maxQueueFrames);
             this.reset();
             this.voiceLockGate.reset();
             this.voiceLockGate.utteranceVerified = true;
-            return { action: "wake", bufferedFrames, result: res, verifyFrameCount, onsetStarted: false, energy: 0 };
+            return { action: "wake", bufferedFrames, result: res, verifyFrameCount, onsetStarted: false, energy: res.peakRms || 0, lockActive: true };
           }
-          this.reset();
-          this.vadGate.resetWakeState();
-          this.vadGate.inSpeech = false;
-          return { action: "reject", bufferedFrames: [], result: res, verifyFrameCount, onsetStarted: false, energy: 0 };
+          if (atMaxWait) {
+            this.reset();
+            this.vadGate.resetWakeState();
+            this.vadGate.inSpeech = false;
+            return { action: "reject", bufferedFrames: [], result: res, verifyFrameCount, onsetStarted: false, energy: res?.peakRms || 0, lockActive: true };
+          }
+          return { action: "hold", bufferedFrames: [], result: null, verifyFrameCount: 0, onsetStarted: false, energy: 0, lockActive: true };
         }
-        return { action: "hold", bufferedFrames: [], result: null, verifyFrameCount: 0, onsetStarted: false, energy: 0 };
+        return { action: "hold", bufferedFrames: [], result: null, verifyFrameCount: 0, onsetStarted: false, energy: 0, lockActive: true };
       }
 
       const wakeEvt = this.vadGate.processWakeFrame(frame);
       if (wakeEvt.wakeTriggered && !manualStop) {
-        const onsetCount = Math.max(1, this.vadGate.wakeConsecutiveFrames || 3);
+        const onsetCount = Math.max(1, this.vadGate.wakeConsecutiveFrames || DEFAULT_WAKE_CONSECUTIVE_FRAMES);
         this.verifying = true;
         this.bufferFrames = wakeEvt.frames.slice(-this.maxQueueFrames);
         // Verify only speech onset onward (keeps pre-roll out of FFT/MFCC while flushing full pre-roll on wake).
         this.verifyFrames = wakeEvt.frames.slice(-onsetCount);
         this.activeMs = this.frameDurationMs * onsetCount;
         this.elapsedMs = this.frameDurationMs * onsetCount;
-        return { action: "hold", bufferedFrames: [], result: null, verifyFrameCount: 0, onsetStarted: true, energy: wakeEvt.energy };
+        this.framesSinceLastCheck = 0;
+        this.hasCheckedOnce = false;
+        return { action: "hold", bufferedFrames: [], result: null, verifyFrameCount: 0, onsetStarted: true, energy: wakeEvt.energy, lockActive: true };
       }
-      return { action: "idle", bufferedFrames: [], result: null, verifyFrameCount: 0, onsetStarted: false, energy: wakeEvt.energy };
+      return { action: "idle", bufferedFrames: [], result: null, verifyFrameCount: 0, onsetStarted: false, energy: wakeEvt.energy, lockActive: true };
     }
 
     const wakeEvt = this.vadGate.processWakeFrame(frame);
     if (wakeEvt.wakeTriggered && !manualStop) {
       const bufferedFrames = wakeEvt.frames.slice(-this.maxQueueFrames);
-      return { action: "wake", bufferedFrames, result: null, verifyFrameCount: bufferedFrames.length, onsetStarted: true, energy: wakeEvt.energy };
+      return { action: "wake", bufferedFrames, result: null, verifyFrameCount: bufferedFrames.length, onsetStarted: true, energy: wakeEvt.energy, lockActive: false };
     }
-    return { action: "idle", bufferedFrames: [], result: null, verifyFrameCount: 0, onsetStarted: false, energy: wakeEvt.energy };
+    return { action: "idle", bufferedFrames: [], result: null, verifyFrameCount: 0, onsetStarted: false, energy: wakeEvt.energy, lockActive: false };
   }
 }
