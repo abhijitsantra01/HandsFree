@@ -43,7 +43,7 @@ export class EventHandler {
     try {
       return this._dispatch(eventName, payload, tabId);
     } catch (err) {
-      console.warn(`[SkyDiveLite:Events] Validation error for '${eventName}':`, err?.message || err);
+      console.warn(`[HandsFree:Events] Validation error for '${eventName}':`, err?.message || err);
       return { ok: false, event_name: eventName, error: err?.message || "Validation error" };
     }
   }

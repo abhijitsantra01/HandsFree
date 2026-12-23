@@ -79,7 +79,7 @@ export function sendLocalEvent(eventType, payload, tabId = null) {
     eventHandler(eventType, payload, typeof tabId === "number" ? tabId : null);
     return true;
   } catch (err) {
-    console.error(`[SkyDiveLite:Bridge] Event handler error for '${eventType}':`, err);
+    console.error(`[HandsFree:Bridge] Event handler error for '${eventType}':`, err);
     return false;
   }
 }

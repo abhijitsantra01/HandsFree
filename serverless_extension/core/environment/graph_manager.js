@@ -172,7 +172,7 @@ export class GraphManager {
         !snapshot.doc_id || !existing.doc_id || snapshot.doc_id === existing.doc_id;
       if (sameDoc && snapshot.nav_gen < existing.nav_gen) {
         console.warn(
-          `[SkyDiveLite:Graph] Rejected stale page_snapshot for tab=${tabId} (incoming=${snapshot.nav_gen} < current=${existing.nav_gen})`
+          `[HandsFree:Graph] Rejected stale page_snapshot for tab=${tabId} (incoming=${snapshot.nav_gen} < current=${existing.nav_gen})`
         );
         return false;
       }
@@ -203,18 +203,18 @@ export class GraphManager {
   applyPageDiff(tabId, diff) {
     const existing = this.graph.pages[tabId];
     if (!existing) {
-      console.warn(`[SkyDiveLite:Graph] Rejected page_diff for tab=${tabId}: no baseline PageState`);
+      console.warn(`[HandsFree:Graph] Rejected page_diff for tab=${tabId}: no baseline PageState`);
       return false;
     }
     if (diff.doc_id && existing.doc_id && diff.doc_id !== existing.doc_id) {
       console.warn(
-        `[SkyDiveLite:Graph] Rejected page_diff for tab=${tabId} (doc_id mismatch)`
+        `[HandsFree:Graph] Rejected page_diff for tab=${tabId} (doc_id mismatch)`
       );
       return false;
     }
     if (diff.nav_gen !== existing.nav_gen) {
       console.warn(
-        `[SkyDiveLite:Graph] Rejected page_diff for tab=${tabId} (nav_gen ${diff.nav_gen} != ${existing.nav_gen})`
+        `[HandsFree:Graph] Rejected page_diff for tab=${tabId} (nav_gen ${diff.nav_gen} != ${existing.nav_gen})`
       );
       return false;
     }

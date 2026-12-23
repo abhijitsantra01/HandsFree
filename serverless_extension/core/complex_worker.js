@@ -43,7 +43,7 @@ export function buildWorkerRequestBody({
   const level = normalizeThinkingLevel(thinkingLevel);
   const isTabular = String(taskType || "").toLowerCase() === "tabular";
   const systemLines = [
-    "You are SkyDiveLite's specialized deep-work engine.",
+    "You are HandsFree's specialized deep-work engine.",
     "Solve the user's coding, tabular/spreadsheet, formula, writing, or analysis task accurately and completely.",
     "Respond ONLY with a valid JSON object matching this exact schema:",
   ];
@@ -309,7 +309,7 @@ export function buildRawCodeRequestBody({
   const isHtml = langNorm === "html" || langNorm === "htm";
 
   const systemLines = [
-    "You are SkyDiveLite's expert code writer.",
+    "You are HandsFree's expert code writer.",
     "Respond ONLY in this exact delimiter format:",
     "<SUMMARY>1-2 concise spoken sentences summarizing what was written.</SUMMARY>",
     `<FILENAME>${filename || `suggested-name.${langNorm === "python" ? "py" : langNorm}`}</FILENAME>`,

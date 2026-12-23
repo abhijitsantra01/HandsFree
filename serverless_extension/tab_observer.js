@@ -5,7 +5,7 @@
  * in docs/03_PROTOCOL_AND_SCHEMAS.md, persisted in chrome.storage.session.
  */
 
-const LOG_PREFIX = "[SkyDiveLite:Observer]";
+const LOG_PREFIX = "[HandsFree:Observer]";
 const STORAGE_KEY = "browserState";
 
 const RESTRICTED_PREFIXES = [

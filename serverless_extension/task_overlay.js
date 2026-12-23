@@ -464,7 +464,7 @@
 
       const lbl = document.createElement("span");
       lbl.className = "sd-label";
-      lbl.textContent = "SkyDiveLite";
+      lbl.textContent = "HandsFree";
 
       const stopBtn = document.createElement("button");
       stopBtn.className = "sd-stop-btn sd-hidden";
@@ -511,12 +511,12 @@
     }
   }
 
-  function show(label = "SkyDiveLite") {
+  function show(label = "HandsFree") {
     if (!ensureHost()) {
       return;
     }
     isActive = true;
-    const text = String(label || "SkyDiveLite");
+    const text = String(label || "HandsFree");
     if (labelEl) {
       labelEl.textContent = text;
     }

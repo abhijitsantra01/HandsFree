@@ -1,4 +1,4 @@
-# SkyDiveLite Serverless
+# HandsFree
 
 **100% Zero-Python Chrome MV3 Voice Agent** — real-time Gemini Live voice control, full Environment Graph, all **28 browser/page/skill/session tools**, and **21 builtin skills** (14 runnable macros + 7 hints) running entirely inside your browser.
 
@@ -49,7 +49,7 @@ Example commands:
 
 ## Troubleshooting
 
-- **Voice logs:** Open `chrome://extensions` → **Inspect views** → `offscreen.html` to view `[SkyDive Heard]`, `[SkyDive Said]`, `[SkyDive ToolCall]`, and `[SkyDive ToolResult]` logs.
+- **Voice logs:** Open `chrome://extensions` → **Inspect views** → `offscreen.html` to view `[HandsFree Heard]`, `[HandsFree Said]`, `[HandsFree ToolCall]`, and `[HandsFree ToolResult]` logs.
 - **Shortcuts not firing:** Check `chrome://extensions/shortcuts` for conflicts.
 - **Mic denied:** Re-open **Setup / API Key** from the popup and grant microphone permission, or check browser site settings for this extension ID.
 - **Standby status (blue):** Gemini Live closes idle sessions after inactivity. Press **Start** or `Alt+Shift+S` to resume.

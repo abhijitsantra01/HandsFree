@@ -74,7 +74,7 @@ import {
   typeFocused,
 } from "./cdp_tools.js";
 
-const LOG_PREFIX = "[SkyDiveLite]";
+const LOG_PREFIX = "[HandsFree]";
 const PAGE_STATES_KEY = "pageStates";
 const PAGE_SNAPSHOTS_KEY = "pageSnapshots";
 
@@ -144,7 +144,7 @@ function parseKeyCombo(keyCombo) {
 
 const debuggerPool = new Map();
 const activeOverlayTasks = new Map();
-let aiThinkingState = { active: false, label: "SkyDiveLite • Thinking...", tabId: null };
+let aiThinkingState = { active: false, label: "HandsFree • Thinking...", tabId: null };
 
 async function syncActionBadgeAndStorage(active, label) {
   try {
@@ -205,7 +205,7 @@ async function withDebugger(tabId, fn, { bringToFront = false, tabUrl = null } =
   const cfg = await getConfig();
   if (!cfg.enableCdp || !chrome.debugger) {
     throw new Error(
-      "CDP Assist is disabled. Enable it in the SkyDiveLite Serverless popup or Setup page."
+      "CDP Assist is disabled. Enable it in the HandsFree popup or Setup page."
     );
   }
   ensureDebuggerListener();
@@ -407,28 +407,28 @@ function formatOverlayLabel(action, params = {}) {
   if (action === "control_media") {
     const act = params?.action || "media";
     if (act === "set_quality" && params?.value) {
-      return `SkyDiveLite • Setting quality to ${params.value}`;
+      return `HandsFree • Setting quality to ${params.value}`;
     }
     if (act === "set_speed" && params?.value) {
-      return `SkyDiveLite • Setting speed to ${params.value}`;
+      return `HandsFree • Setting speed to ${params.value}`;
     }
-    return `SkyDiveLite • Media (${act})`;
+    return `HandsFree • Media (${act})`;
   }
   const labels = {
-    read_page_content: "SkyDiveLite • Reading page",
-    refresh_page_state: "SkyDiveLite • Reading page",
-    type_text: "SkyDiveLite • Typing text",
-    type_focused: "SkyDiveLite • Typing text",
-    click_element: "SkyDiveLite • Clicking target",
-    click_at: "SkyDiveLite • Clicking target",
-    inspect_ax_tree: "SkyDiveLite • Inspecting page",
-    act_on_ax_node: "SkyDiveLite • Interacting",
-    capture_viewport: "SkyDiveLite • Capturing view",
-    scroll_page: "SkyDiveLite • Scrolling",
-    hover_at: "SkyDiveLite • Hovering",
-    press_key: "SkyDiveLite • Pressing key",
+    read_page_content: "HandsFree • Reading page",
+    refresh_page_state: "HandsFree • Reading page",
+    type_text: "HandsFree • Typing text",
+    type_focused: "HandsFree • Typing text",
+    click_element: "HandsFree • Clicking target",
+    click_at: "HandsFree • Clicking target",
+    inspect_ax_tree: "HandsFree • Inspecting page",
+    act_on_ax_node: "HandsFree • Interacting",
+    capture_viewport: "HandsFree • Capturing view",
+    scroll_page: "HandsFree • Scrolling",
+    hover_at: "HandsFree • Hovering",
+    press_key: "HandsFree • Pressing key",
   };
-  return labels[action] || "SkyDiveLite • Working";
+  return labels[action] || "HandsFree • Working";
 }
 
 async function beginTabOverlay(tabId, label) {
@@ -441,7 +441,7 @@ async function beginTabOverlay(tabId, label) {
   }
   const nextCount = (activeOverlayTasks.get(tabId) || 0) + 1;
   activeOverlayTasks.set(tabId, nextCount);
-  const text = label || "SkyDiveLite";
+  const text = label || "HandsFree";
   await syncActionBadgeAndStorage(true, text);
   try {
     await sendTabMessageWithEnsure(tabId, {
@@ -1181,7 +1181,7 @@ export async function executeBrowserAction(action, params = {}) {
 
     if (action === "set_ai_status") {
       const isActive = Boolean(params?.active);
-      const label = params?.label || "SkyDiveLite • Thinking...";
+      const label = params?.label || "HandsFree • Thinking...";
       let targetTabId = typeof params?.tab_id === "number" ? params.tab_id : null;
       if (targetTabId === null) {
         const [activeTab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });

@@ -153,7 +153,7 @@ export class SkillRegistry {
           }
         }
       } catch (err) {
-        console.warn(`[SkyDiveLite:Skills] Failed to load ${file}:`, err?.message || err);
+        console.warn(`[HandsFree:Skills] Failed to load ${file}:`, err?.message || err);
       }
     }
     this._byId = byId;

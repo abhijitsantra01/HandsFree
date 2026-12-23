@@ -900,7 +900,7 @@ test("extension invariants: 35 tools, debugger permission, autoGainControl off, 
   // Session-level Voice Lock: LISTENING bypasses PreLlmVoiceLockGate for zero-delay streaming
   assert.ok(!offscreenSrc.includes("voiceLockGate.process("));
   assert.ok(offscreenSrc.includes("isIntentionalSleepClose = true"));
-  assert.ok(offscreenSrc.includes("[SkyDive Lifecycle]"));
+  assert.ok(offscreenSrc.includes("[HandsFree Lifecycle]"));
   assert.ok(offscreenSrc.includes("OFFSCREEN_GET_STATE"));
   assert.ok(offscreenSrc.includes('type: "OFFSCREEN_KEEPALIVE",\n          state: sessionManager.state,\n          muted: sessionManager.muted'));
 

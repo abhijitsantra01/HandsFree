@@ -25,7 +25,7 @@
     return;
   }
 
-  const LOG_PREFIX = "[SkyDiveLite:Content]";
+  const LOG_PREFIX = "[HandsFree:Content]";
   const DEBOUNCE_MS = 1000;
   const MAX_WAIT_MS = 2500;
   const IGNORED_ATTRIBUTES = new Set(["style", "class", "data-skydive-id"]);
@@ -196,7 +196,7 @@
           overlay.setSuspended(message.suspended);
         }
         if (message.active === true) {
-          overlay.show(message.label || "SkyDiveLite");
+          overlay.show(message.label || "HandsFree");
         } else if (message.active === false) {
           overlay.hide();
         }
