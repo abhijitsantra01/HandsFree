@@ -12,7 +12,7 @@ export const DEFAULT_VERIFY_HOLD_MS = 550;
 export const DEFAULT_VERIFY_MAX_WAIT_MS = 1800;
 export const DEFAULT_BARGE_IN_VERIFY_HOLD_MS = 320;
 export const PRE_ROLL_FRAMES = 16; // 16 * 32 ms = 512 ms
-export const DEFAULT_PLAYBACK_TAIL_MS = 220;
+export const DEFAULT_PLAYBACK_TAIL_MS = 120;
 export const DEFAULT_RMS_THRESHOLD = 0.015;
 export const DEFAULT_HANGOVER_MS = 380;
 export const DEFAULT_WAKE_CONSECUTIVE_FRAMES = 3; // ~96 ms sustained speech prevents click/thump false wakes

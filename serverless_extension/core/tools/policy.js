@@ -232,14 +232,14 @@ export class PolicyEngine {
 
   _buildPrompt(action, { elementName = "", sensitive = false, tabCount = 1 } = {}) {
     if (action === "close_tab") {
-      return `Confirm closing ${tabCount} tabs? Say 'Yes, confirm' within 15 seconds.`;
+      return `Close ${tabCount} tab${tabCount === 1 ? "" : "s"}? Say yes to confirm.`;
     }
     if (action === "type_text" && sensitive) {
       const label = elementName || "sensitive field";
-      return `Confirm typing into sensitive field '${label}'? Say 'Yes, confirm' within 15 seconds.`;
+      return `Type in sensitive field '${label}'? Say yes to confirm.`;
     }
     const label = elementName || action;
-    return `Confirm high-risk action '${label}'? Say 'Yes, confirm' within 15 seconds.`;
+    return `Confirm '${label}'? Say yes to confirm.`;
   }
 
   toToolDict(decision) {
@@ -285,6 +285,7 @@ export const QUIET_SILENT_ACTION_TOOLS = new Set([
   "edit_code_lines",
   "workspace_find_replace",
   "cancel_active_task",
+  "confirm_action",
   "stop_listening",
   "enter_sleep",
 ]);
@@ -301,7 +302,6 @@ export const SPEAK_TIER_TOOLS = new Set([
   "find_elements",
   "inspect_ax_tree",
   "capture_viewport",
-  "confirm_action",
   "delegate_complex_task",
   "write_code",
   "read_code_lines",

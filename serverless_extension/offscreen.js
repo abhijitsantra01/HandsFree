@@ -66,6 +66,7 @@ let turnToolResults = [];
 let shouldSuppressTurnAudio = false;
 let silentTurnLogged = false;
 let turnHasToolCall = false;
+let awaitingConfirmationReply = false;
 const turnAudioHold = new TurnAudioHoldGate();
 
 function resetTurnAudioGate() {
@@ -89,13 +90,13 @@ function measurePcmChunk(base64Data, mimeType) {
   return { durationMs, rms };
 }
 
-// Sleep, auto-wake & Voice Lock state
-const MAX_WAKE_QUEUE_FRAMES = 160; // ~5 seconds @ 32 ms/frame
+// Sleep, auto-wake & Session-Level Voice Lock state
+const MAX_WAKE_QUEUE_FRAMES = 250; // ~8 seconds max @ 32 ms/frame (prevents unbounded RAM growth)
 const WAKE_VERIFY_HOLD_MS = 550;
 const WAKE_FRAME_MS = 32;
 const KEEPALIVE_INTERVAL_MS = 20000;
 const RETRY_DELAY_MS = 250;
-let wakeAudioQueue = [];
+let pendingWakeFrames = [];
 let wakeSpeechEndedDuringConnect = false;
 let usedResumptionHandle = false;
 let sleepCheckTimer = null;
@@ -263,6 +264,11 @@ async function enqueuePcmAudio(base64Data, mimeType) {
     activeSources.delete(source);
     if (activeSources.size === 0) {
       vadGate.setModelSpeaking(false);
+      // Clear post-playback tail immediately after a confirmation prompt so instant "Yes"/"No" is never clipped.
+      if (awaitingConfirmationReply) {
+        vadGate.micResumeAt = 0;
+        awaitingConfirmationReply = false;
+      }
     }
   };
   source.start(startAt);
@@ -315,8 +321,9 @@ function enterSleepMode(reason = "enter_sleep") {
   voiceLockGate.reset();
   resetWakeVerification();
   pendingToolCalls = 0;
-  wakeAudioQueue = [];
+  pendingWakeFrames = [];
   wakeSpeechEndedDuringConnect = false;
+  awaitingConfirmationReply = false;
   sessionManager.enterSleep(reason);
   console.log(
     `[SkyDive Sleep ${ts()}] Entered zero-token SLEEP (${reason}); wakeThreshold=${vadGate.wakeThreshold.toFixed(4)}, voiceLock=${voiceLockGate.isActive()}.`
@@ -324,10 +331,10 @@ function enterSleepMode(reason = "enter_sleep") {
 }
 
 function flushWakeAudioQueue(ws) {
-  if (wakeAudioQueue.length === 0) return;
-  const frames = wakeAudioQueue.slice();
+  if (pendingWakeFrames.length === 0) return;
+  const frames = pendingWakeFrames.slice();
   const endedDuringConnect = wakeSpeechEndedDuringConnect;
-  wakeAudioQueue = [];
+  pendingWakeFrames = [];
   wakeSpeechEndedDuringConnect = false;
   for (const frame of frames) {
     sendJson(ws, buildAudioChunkMessage(bytesToBase64(frame)));
@@ -391,16 +398,16 @@ async function startMicCapture(epoch) {
         return;
       }
       if (wakeOut.action === "wake") {
-        wakeAudioQueue = wakeOut.bufferedFrames;
+        pendingWakeFrames = wakeOut.bufferedFrames.slice(-MAX_WAKE_QUEUE_FRAMES);
         wakeSpeechEndedDuringConnect = false;
         if (wakeOut.result) {
           const r = wakeOut.result;
           console.log(
-            `[SkyDive Wake ${ts()}] mode=SLEEPING sampleRate=16000 frames=${wakeOut.verifyFrameCount ?? 0} peakRms=${Number(r.peakRms || 0).toFixed(4)} voicedFrames=${r.voicedFrames ?? 0} score=${r.score}/${r.threshold} mfcc=${r.mfccScore ?? 0} f0=${r.f0Score ?? 0} reason=${r.reason || "accepted"} -> reconnecting (${wakeAudioQueue.length} buffered)...`
+            `[SkyDive Wake ${ts()}] mode=SLEEPING sampleRate=16000 frames=${wakeOut.verifyFrameCount ?? 0} peakRms=${Number(r.peakRms || 0).toFixed(4)} voicedFrames=${r.voicedFrames ?? 0} score=${r.score}/${r.threshold} mfcc=${r.mfccScore ?? 0} f0=${r.f0Score ?? 0} reason=${r.reason || "accepted"} -> reconnecting (${pendingWakeFrames.length} buffered)...`
           );
         } else {
           console.log(
-            `[SkyDive Wake ${ts()}] mode=SLEEPING speech energy=${Number(wakeOut.energy || 0).toFixed(4)} -> reconnecting (${wakeAudioQueue.length} buffered)...`
+            `[SkyDive Wake ${ts()}] mode=SLEEPING speech energy=${Number(wakeOut.energy || 0).toFixed(4)} -> reconnecting (${pendingWakeFrames.length} buffered)...`
           );
         }
         isIntentionalSleepClose = false;
@@ -410,77 +417,27 @@ async function startMicCapture(epoch) {
       return;
     }
 
-    // While reconnecting / awaiting setupComplete, buffer wake speech so nothing is clipped.
+    // Zero-drop continuous buffering while CONNECTING / RECONNECTING (awaiting setupComplete).
     if (!setupComplete) {
       if (
         sessionManager.state === SessionState.CONNECTING ||
         sessionManager.state === SessionState.RECONNECTING
       ) {
+        pendingWakeFrames.push(pcmInt16);
+        if (pendingWakeFrames.length > MAX_WAKE_QUEUE_FRAMES) {
+          pendingWakeFrames.shift();
+        }
         const vadEvt = vadGate.processFrame(pcmInt16);
-        if (!vadEvt.gated) {
-          wakeAudioQueue.push(pcmInt16);
-          if (wakeAudioQueue.length > MAX_WAKE_QUEUE_FRAMES) {
-            wakeAudioQueue.shift();
-          }
-          if (vadEvt.speechEnded) {
-            wakeSpeechEndedDuringConnect = true;
-          }
+        if (vadEvt.speechEnded) {
+          wakeSpeechEndedDuringConnect = true;
         }
       }
       return;
     }
 
+    // Session-Level Voice Lock: once awake in LISTENING, stream directly through VadGate
+    // with zero 450ms hold delay so follow-ups and 1-word confirmations ("Yes"/"No") are instant.
     const vadEvt = vadGate.processFrame(pcmInt16);
-    const lockEvt = voiceLockGate.process(pcmInt16, vadEvt);
-    if (lockEvt.warnMissingProfile) {
-      console.warn("[SkyDive VoiceLock] Enabled but no voiceProfile saved — bypassing verification.");
-    }
-    if (lockEvt.action !== "passthrough") {
-      if (lockEvt.action === "drop" || lockEvt.action === "hold") {
-        return;
-      }
-      if (lockEvt.action === "reject") {
-        if (lockEvt.bargeInRejected && activeSources.size > 0) {
-          vadGate.isModelSpeaking = true;
-        }
-        const r = lockEvt.result || {};
-        console.log(
-          `[SkyDive VoiceLock ${ts()}] mode=LISTENING sampleRate=16000 frames=${lockEvt.verifyFrameCount ?? 0} peakRms=${Number(r.peakRms || 0).toFixed(4)} voicedFrames=${r.voicedFrames ?? 0} score=${r.score ?? 0}/${r.threshold ?? 0} mfcc=${r.mfccScore ?? 0} f0=${r.f0Score ?? 0} reason=${r.reason || "rejected"}`
-        );
-        return;
-      }
-      if (lockEvt.action === "flush_accept") {
-        const r = lockEvt.result || {};
-        console.log(
-          `[SkyDive VoiceLock ${ts()}] mode=LISTENING sampleRate=16000 frames=${lockEvt.verifyFrameCount ?? 0} peakRms=${Number(r.peakRms || 0).toFixed(4)} voicedFrames=${r.voicedFrames ?? 0} score=${r.score ?? 0}/${r.threshold ?? 0} mfcc=${r.mfccScore ?? 0} f0=${r.f0Score ?? 0} reason=${r.reason || "accepted"}`
-        );
-        if (lockEvt.bargeInAccepted) {
-          stopPlaybackImmediately();
-          vadGate.isModelSpeaking = false;
-          vadGate.micResumeAt = 0;
-          console.log(`[SkyDive BargeIn ${ts()}] Verified user interrupted playback (${lockEvt.framesToSend.length} frames).`);
-        }
-        resetTurnAudioGate();
-        sessionManager.touchActivity();
-        for (const f of lockEvt.framesToSend) {
-          sendJson(socket, buildAudioChunkMessage(bytesToBase64(f)));
-        }
-        if (lockEvt.sendStreamEnd) {
-          sendJson(socket, buildAudioStreamEndMessage());
-          console.log(`[SkyDive AudioStreamEnd ${ts()}] End-of-speech signaled.`);
-        }
-        return;
-      }
-      if (lockEvt.action === "stream") {
-        sessionManager.touchActivity();
-        sendJson(socket, buildAudioChunkMessage(bytesToBase64(pcmInt16)));
-        if (lockEvt.sendStreamEnd) {
-          sendJson(socket, buildAudioStreamEndMessage());
-          console.log(`[SkyDive AudioStreamEnd ${ts()}] End-of-speech signaled.`);
-        }
-        return;
-      }
-    }
 
     if (vadEvt.bargeIn) {
       // Instant client-side barge-in: stop playback immediately and stream buffered pre-roll + onset frames.
@@ -653,6 +610,9 @@ async function handleToolCalls(ws, epoch, functionCalls) {
   silentTurnLogged = false;
   // Pre-tool filler phase is over once toolResponse is ready.
   turnHasToolCall = false;
+  awaitingConfirmationReply = turnToolResults.some(
+    (r) => r && (r.requiresConfirmation || r.status === "confirmation_required")
+  );
   if (!shouldSuppressTurnAudio) {
     // Allow confirmation prompts, errors, warnings, and Q&A readbacks to speak immediately.
     turnAudioHold.releaseForPostToolSpeech();
@@ -887,6 +847,7 @@ async function connectGeminiLive({ isReconnect = false, overrideConfig = null } 
       graphSummary: activeContextSummary,
       activeSkillsHint,
       asyncReasoning: currentModelConfig.asyncReasoning,
+      responseMode,
     });
     const setupMsg = buildSetupMessage({
       model: currentModelConfig.wireModel,
@@ -1014,8 +975,9 @@ function stopSession({ sleep = false } = {}) {
   stopSleepTimer();
   sessionEpoch = sessionManager.nextEpoch();
   setupComplete = false;
-  wakeAudioQueue = [];
+  pendingWakeFrames = [];
   wakeSpeechEndedDuringConnect = false;
+  awaitingConfirmationReply = false;
   resetWakeVerification();
   voiceLockGate.reset();
   closeActiveSocket();
@@ -1115,9 +1077,20 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       if (!voiceResponseEnabled) stopPlaybackImmediately();
     }
     if (patch.responseMode === "quiet" || patch.responseMode === "normal") {
+      const changed = responseMode !== patch.responseMode;
       responseMode = patch.responseMode;
       resetTurnAudioGate();
       console.log(`[SkyDive QuietMode ${ts()}] responseMode -> ${responseMode}`);
+      if (
+        changed &&
+        socket &&
+        socket.readyState === WebSocket.OPEN &&
+        !vadGate.isModelSpeaking &&
+        pendingToolCalls === 0
+      ) {
+        closeActiveSocket();
+        connectGeminiLive({ isReconnect: true, overrideConfig: lastSessionConfig });
+      }
     }
     if (typeof patch.allowInterruption === "boolean") {
       const nextVal = patch.allowInterruption;

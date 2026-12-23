@@ -63,6 +63,7 @@ import {
   validateRangeRef,
   valuesMatchReadback,
 } from "./core/workspace_tools.js";
+import { runDeterministicFullscreen } from "./core/media_tools.js";
 import {
   actOnAxNode,
   captureViewport,
@@ -609,17 +610,26 @@ async function executeMediaControlInMainWorld(mediaAction, rawValue) {
   const reqLower = req.toLowerCase();
 
   const getPrimaryVideo = () => {
-    const videos = Array.from(document.querySelectorAll("video"))
-      .filter((v) => {
+    const vpW = window.innerWidth || 1280;
+    const vpH = window.innerHeight || 720;
+    const measured = Array.from(document.querySelectorAll("video"))
+      .map((v) => {
         const r = v.getBoundingClientRect();
-        return r.width > 0 && r.height > 0;
+        const visible = r.width > 0 && r.height > 0;
+        const inVp = visible && r.right > 0 && r.bottom > 0 && r.left < vpW && r.top < vpH;
+        const playing = !v.paused && !v.ended && v.readyState >= 2;
+        return { v, r, area: r.width * r.height, visible, inVp, playing };
       })
-      .sort((a, b) => {
-        const ra = a.getBoundingClientRect();
-        const rb = b.getBoundingClientRect();
-        return rb.width * rb.height - ra.width * ra.height;
-      });
-    return videos[0] || null;
+      .filter((x) => x.visible);
+    if (measured.length === 0) return null;
+    const playingInVp = measured.filter((x) => x.inVp && x.playing).sort((a, b) => b.area - a.area);
+    if (playingInVp.length > 0) return playingInVp[0].v;
+    const largeInVp = measured
+      .filter((x) => x.inVp && x.r.width >= 160 && x.r.height >= 90)
+      .sort((a, b) => b.area - a.area);
+    if (largeInVp.length > 0) return largeInVp[0].v;
+    measured.sort((a, b) => b.area - a.area);
+    return measured[0].v;
   };
 
   if (mediaAction === "set_quality") {
@@ -965,6 +975,10 @@ async function executeMediaControlInMainWorld(mediaAction, rawValue) {
   if (!v) return { ok: false, error: "No visible video element found." };
   if (mediaAction === "play") await v.play();
   else if (mediaAction === "pause") v.pause();
+  else if (mediaAction === "toggle" || mediaAction === "toggle_play") {
+    if (v.paused) await v.play();
+    else v.pause();
+  }
   else if (mediaAction === "mute") v.muted = true;
   else if (mediaAction === "unmute") v.muted = false;
   else return { ok: false, error: `Unsupported media action: ${mediaAction}` };
@@ -1338,88 +1352,93 @@ export async function executeBrowserAction(action, params = {}) {
         }
 
         if (mediaAction === "fullscreen") {
-          // DOM-first fullscreen attempt (zero debugger attach when allowed).
-          let domFsResult = null;
-          try {
-            const domExec = await chrome.scripting.executeScript({
-              target: { tabId },
-              world: "MAIN",
-              func: executeMediaControlInMainWorld,
-              args: [mediaAction, params.value ?? ""],
-            });
-            domFsResult = domExec?.[0]?.result || null;
-          } catch {
-            domFsResult = null;
-          }
-          if (domFsResult?.ok) {
-            return makeActionResult(true, null, null, { action: mediaAction, ...domFsResult });
-          }
+          // Deterministic 4-step enter fullscreen via shared withDebugger() (1500 ms auto-detach).
+          const pickVideoExpr = `(() => {
+            const vpW = window.innerWidth || 1280;
+            const vpH = window.innerHeight || 720;
+            const measured = Array.from(document.querySelectorAll('video'))
+              .map((v) => {
+                const r = v.getBoundingClientRect();
+                const visible = r.width > 0 && r.height > 0;
+                const inVp = visible && r.right > 0 && r.bottom > 0 && r.left < vpW && r.top < vpH;
+                const playing = !v.paused && !v.ended && v.readyState >= 2;
+                return { v, r, area: r.width * r.height, visible, inVp, playing };
+              })
+              .filter((x) => x.visible);
+            if (measured.length === 0) return null;
+            const playingInVp = measured.filter((x) => x.inVp && x.playing).sort((a, b) => b.area - a.area);
+            if (playingInVp.length > 0) return playingInVp[0].v;
+            const largeInVp = measured.filter((x) => x.inVp && x.r.width >= 160 && x.r.height >= 90).sort((a, b) => b.area - a.area);
+            if (largeInVp.length > 0) return largeInVp[0].v;
+            measured.sort((a, b) => b.area - a.area);
+            return measured[0].v;
+          })()`;
 
-          // Fallback to trusted CDP input only if DOM fullscreen failed.
           const fsResult = await withDebugger(
             tabId,
-            async (debuggee) => {
-              const apiCheck = await cdpEvaluate(
-                debuggee,
-                `(async () => {
-                  if (document.fullscreenElement) return { fullscreen: true, method: 'already_fullscreen' };
-                  const videos = Array.from(document.querySelectorAll('video')).filter(v => {
-                    const r = v.getBoundingClientRect();
-                    return r.width > 0 && r.height > 0;
-                  }).sort((a, b) => {
-                    const ra = a.getBoundingClientRect();
-                    const rb = b.getBoundingClientRect();
-                    return (rb.width * rb.height) - (ra.width * ra.height);
-                  });
-                  const target = document.querySelector('#movie_player') || videos[0];
-                  let error = null;
-                  if (target && target.requestFullscreen) {
-                    try {
-                      await target.requestFullscreen();
-                    } catch (e) {
-                      error = e?.message || String(e);
-                    }
-                  }
-                  if (document.fullscreenElement) return { fullscreen: true, method: 'requestFullscreen' };
-                  const btn = document.querySelector('.ytp-fullscreen-button, [aria-label*="fullscreen" i], [title*="fullscreen" i]');
-                  if (btn) {
-                    const r = btn.getBoundingClientRect();
-                    if (r.width > 0 && r.height > 0) {
-                      return { fullscreen: false, click: { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }, error };
-                    }
-                  }
-                  return { fullscreen: false, error: error || 'No fullscreen target available.' };
-                })()`
-              );
-              const step1 = apiCheck?.result?.value;
-              if (step1?.fullscreen) {
-                return { ok: true, fullscreen: true, method: step1.method };
-              }
-              if (step1?.click) {
-                await cdpDispatchClick(debuggee, step1.click.x, step1.click.y);
-                const afterClick = await cdpEvaluate(debuggee, `Boolean(document.fullscreenElement)`);
-                if (afterClick?.result?.value) {
-                  return { ok: true, fullscreen: true, method: "trusted_button_click" };
-                }
-              }
-              await cdpEvaluate(
-                debuggee,
-                `(() => {
-                  const p = document.querySelector('#movie_player, video');
-                  if (p && p.focus) p.focus();
-                })()`
-              );
-              await cdpDispatchKey(debuggee, "f");
-              const afterKey = await cdpEvaluate(debuggee, `Boolean(document.fullscreenElement)`);
-              if (afterKey?.result?.value) {
-                return { ok: true, fullscreen: true, method: "cdp_key_f" };
-              }
-              return {
-                ok: false,
-                fullscreen: false,
-                error: step1?.error || "Fullscreen verification failed (document.fullscreenElement is null).",
-              };
-            },
+            async (debuggee) =>
+              runDeterministicFullscreen({
+                verifyDelayMs: 100,
+                checkFullscreen: async () => {
+                  const res = await cdpEvaluate(debuggee, `Boolean(document.fullscreenElement)`);
+                  return Boolean(res?.result?.value);
+                },
+                clearFocusAndPrepare: async () => {
+                  const res = await cdpEvaluate(
+                    debuggee,
+                    `(() => {
+                      let blurredInput = false;
+                      const active = document.activeElement;
+                      const tag = active ? String(active.tagName || '').toUpperCase() : '';
+                      if (active && (tag === 'INPUT' || tag === 'TEXTAREA' || active.isContentEditable)) {
+                        active.blur();
+                        blurredInput = true;
+                      }
+                      const v = ${pickVideoExpr};
+                      const player = document.querySelector('#movie_player, .html5-video-player') || v?.parentElement || v;
+                      if (player && typeof player.focus === 'function') {
+                        player.focus();
+                      }
+                      return { blurredInput };
+                    })()`
+                  );
+                  return res?.result?.value || { blurredInput: false };
+                },
+                dispatchTrustedKeyF: async () => {
+                  await cdpDispatchKey(debuggee, "f");
+                },
+                requestFullscreenFallback: async () => {
+                  const res = await cdpEvaluate(
+                    debuggee,
+                    `(async () => {
+                      if (document.fullscreenElement) return { fullscreen: true, method: 'already_fullscreen' };
+                      const v = ${pickVideoExpr};
+                      const target = v || document.querySelector('#movie_player, .html5-video-player');
+                      let error = null;
+                      if (target && typeof target.requestFullscreen === 'function') {
+                        try {
+                          await target.requestFullscreen();
+                        } catch (e) {
+                          error = e?.message || String(e);
+                        }
+                      }
+                      if (!document.fullscreenElement && v?.parentElement && typeof v.parentElement.requestFullscreen === 'function') {
+                        try {
+                          await v.parentElement.requestFullscreen();
+                        } catch (e) {
+                          error = e?.message || String(e);
+                        }
+                      }
+                      return {
+                        fullscreen: Boolean(document.fullscreenElement),
+                        method: document.fullscreenElement ? 'cdp_request_fullscreen' : null,
+                        error,
+                      };
+                    })()`
+                  );
+                  return res?.result?.value || { fullscreen: false, error: "requestFullscreen failed." };
+                },
+              }),
             { bringToFront: true, tabUrl }
           );
           if (!fsResult?.ok) {

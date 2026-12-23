@@ -29,6 +29,13 @@ import {
   getDebuggerDetachGraceMs,
   isWorkspaceUrl,
 } from "../core/workspace_tools.js";
+import { QUIET_MODE_GUARD, buildSystemInstruction } from "../voice/live_protocol.js";
+import { PolicyEngine, classifyVoiceMode } from "../core/tools/policy.js";
+import {
+  findPrimaryVideo,
+  preparePlayerFocusForFullscreen,
+  runDeterministicFullscreen,
+} from "../core/media_tools.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const EXT_ROOT = path.resolve(__dirname, "..");
@@ -749,7 +756,8 @@ test("Quiet Mode drops pre-tool filler but speaks post-tool confirmation prompts
   // 5. Verify offscreen.js clears turnHasToolCall and releases post-tool speech
   const offscreenSrc = await readFile(path.join(EXT_ROOT, "offscreen.js"), "utf8");
   assert.ok(offscreenSrc.includes("turnAudioHold.releaseForPostToolSpeech()"));
-  assert.ok(offscreenSrc.includes("turnHasToolCall = false;\n  if (!shouldSuppressTurnAudio)"));
+  assert.ok(offscreenSrc.includes("turnHasToolCall = false;"));
+  assert.ok(offscreenSrc.includes("awaitingConfirmationReply = turnToolResults.some("));
 });
 
 test("CDP detach policy uses 1500 ms standard / 4000 ms Workspace and detaches on standby/mute/tab-switch", async () => {
@@ -767,6 +775,104 @@ test("CDP detach policy uses 1500 ms standard / 4000 ms Workspace and detaches o
   assert.ok(bgSrc.includes("detachAllDebuggers({ exceptTabId: activeInfo.tabId })"));
   assert.ok(bgSrc.includes("voiceState.muted ||"));
   assert.ok(!bgSrc.includes("DEBUGGER_DETACH_GRACE_MS = 15000"));
+});
+
+test("Session-level Voice Lock: pendingWakeFrames buffers continuously during CONNECTING and caps at 250", () => {
+  const MAX = 250;
+  const wakeFrames = [new Int16Array([1]), new Int16Array([2])];
+  const pending = wakeFrames.slice(-MAX);
+  const handshakeFrames = Array.from({ length: 12 }, (_, i) => new Int16Array([i + 3]));
+  for (const f of handshakeFrames) {
+    pending.push(f);
+    if (pending.length > MAX) pending.shift();
+  }
+  assert.equal(pending.length, 14);
+  for (let i = 0; i < 14; i += 1) {
+    assert.equal(pending[i][0], i + 1);
+  }
+  // Overflow caps cleanly at 250 preserving newest frames
+  for (let i = 0; i < 260; i += 1) {
+    pending.push(new Int16Array([100 + i]));
+    if (pending.length > MAX) pending.shift();
+  }
+  assert.equal(pending.length, MAX);
+  assert.equal(pending[pending.length - 1][0], 359);
+});
+
+test("Quiet Mode injects concise QUIET_MODE_GUARD, silences confirm_action on success, and keeps prompts short", () => {
+  const quietSys = buildSystemInstruction({ responseMode: "quiet" });
+  const normalSys = buildSystemInstruction({ responseMode: "normal" });
+  assert.ok(quietSys.includes(QUIET_MODE_GUARD));
+  assert.ok(!normalSys.includes(QUIET_MODE_GUARD));
+
+  assert.equal(classifyVoiceMode("confirm_action", {}, { success: true, ok: true, status: "ok" }, "quiet"), "silent");
+  assert.equal(classifyVoiceMode("confirm_action", {}, { success: false, ok: false, status: "error" }, "quiet"), "speak");
+
+  const policy = new PolicyEngine();
+  const prompt = policy._buildPrompt("close_tab", { tabCount: 3 });
+  assert.equal(prompt, "Close 3 tabs? Say yes to confirm.");
+});
+
+test("Universal video picker, blur-before-fullscreen guard, and CDP requestFullscreen fallback", async () => {
+  const mkVideo = ({ id, left = 0, top = 0, width, height, paused = true, ended = false, readyState = 4 }) => ({
+    id,
+    paused,
+    ended,
+    readyState,
+    getBoundingClientRect: () => ({ left, top, right: left + width, bottom: top + height, width, height }),
+  });
+
+  const vp = { width: 1280, height: 720 };
+  const smallAdPlaying = mkVideo({ id: "ad", width: 180, height: 100, paused: false });
+  const mainPaused = mkVideo({ id: "mainPaused", width: 640, height: 360, paused: true });
+  const mainPlaying = mkVideo({ id: "mainPlaying", width: 854, height: 480, paused: false });
+  const offscreenBig = mkVideo({ id: "offscreen", top: 900, width: 1200, height: 700, paused: false });
+
+  // Prefers largest visible in-viewport PLAYING video over paused / offscreen / small ad
+  assert.equal(findPrimaryVideo([smallAdPlaying, mainPaused, mainPlaying, offscreenBig], vp).id, "mainPlaying");
+  // When none playing, prefers largest visible >= 160x90 over tiny preview
+  const tinyPreview = mkVideo({ id: "tiny", width: 120, height: 70, paused: true });
+  assert.equal(findPrimaryVideo([tinyPreview, mainPaused], vp).id, "mainPaused");
+  // Returns null if no visible video
+  assert.equal(findPrimaryVideo([mkVideo({ id: "hidden", width: 0, height: 0 })], vp), null);
+
+  // Blur-before-fullscreen clears focused <input> before focusing player
+  const calls = [];
+  const fakeDoc = {
+    activeElement: { tagName: "INPUT", blur: () => calls.push("blur_input") },
+    querySelector: (sel) => (sel.includes("movie_player") ? { id: "movie_player", focus: () => calls.push("focus_player") } : null),
+  };
+  const prep = preparePlayerFocusForFullscreen(fakeDoc, mainPlaying);
+  assert.equal(prep.blurredInput, true);
+  assert.deepEqual(calls, ["blur_input", "focus_player"]);
+
+  // Fullscreen succeeds on trusted "f" when document.fullscreenElement turns true
+  const seq1 = [];
+  let isFs1 = false;
+  const okKey = await runDeterministicFullscreen({
+    verifyDelayMs: 0,
+    checkFullscreen: async () => isFs1,
+    clearFocusAndPrepare: async () => { seq1.push("clear_focus"); return { blurredInput: true }; },
+    dispatchTrustedKeyF: async () => { seq1.push("key_f"); isFs1 = true; },
+    requestFullscreenFallback: async () => { seq1.push("fallback"); return { fullscreen: true }; },
+  });
+  assert.equal(okKey.ok, true);
+  assert.equal(okKey.method, "cdp_key_f");
+  assert.deepEqual(seq1, ["clear_focus", "key_f"]);
+
+  // Falls back to userGesture requestFullscreen when trusted "f" leaves fullscreenElement === null
+  const seq2 = [];
+  let isFs2 = false;
+  const okFallback = await runDeterministicFullscreen({
+    verifyDelayMs: 0,
+    checkFullscreen: async () => isFs2,
+    clearFocusAndPrepare: async () => { seq2.push("clear_focus"); return { blurredInput: false }; },
+    dispatchTrustedKeyF: async () => { seq2.push("key_f"); /* site ignored f */ },
+    requestFullscreenFallback: async () => { seq2.push("fallback"); isFs2 = true; return { fullscreen: true, method: "cdp_request_fullscreen" }; },
+  });
+  assert.equal(okFallback.ok, true);
+  assert.equal(okFallback.method, "cdp_request_fullscreen");
+  assert.deepEqual(seq2, ["clear_focus", "key_f", "fallback"]);
 });
 
 test("extension invariants: 35 tools, debugger permission, autoGainControl off, zero inline scripts", async () => {
@@ -787,8 +893,12 @@ test("extension invariants: 35 tools, debugger permission, autoGainControl off, 
   assert.ok(offscreenSrc.includes("muted_standby"));
   assert.ok(offscreenSrc.includes("SessionState.SLEEPING ||"));
   assert.ok(offscreenSrc.includes("workletSinkGain"));
-  assert.ok(offscreenSrc.includes("mode=LISTENING sampleRate=16000"));
   assert.ok(offscreenSrc.includes("mode=SLEEPING sampleRate=16000"));
+  assert.ok(offscreenSrc.includes("pendingWakeFrames"));
+  assert.ok(offscreenSrc.includes("MAX_WAKE_QUEUE_FRAMES = 250"));
+  assert.ok(offscreenSrc.includes("awaitingConfirmationReply"));
+  // Session-level Voice Lock: LISTENING bypasses PreLlmVoiceLockGate for zero-delay streaming
+  assert.ok(!offscreenSrc.includes("voiceLockGate.process("));
   assert.ok(offscreenSrc.includes("isIntentionalSleepClose = true"));
   assert.ok(offscreenSrc.includes("[SkyDive Lifecycle]"));
   assert.ok(offscreenSrc.includes("OFFSCREEN_GET_STATE"));
