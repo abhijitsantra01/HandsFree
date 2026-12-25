@@ -35,12 +35,27 @@ function isInViewport(rect, viewport) {
   return rect.right > 0 && rect.bottom > 0 && rect.left < vpW && rect.top < vpH;
 }
 
+function getIntersectionArea(rect, viewport) {
+  const vpW = Number(viewport?.width) || 1280;
+  const vpH = Number(viewport?.height) || 720;
+  const left = Math.max(0, rect.left);
+  const top = Math.max(0, rect.top);
+  const right = Math.min(vpW, rect.right);
+  const bottom = Math.min(vpH, rect.bottom);
+  return Math.max(0, right - left) * Math.max(0, bottom - top);
+}
+
+function getCenterProximityScore(rect, viewport) {
+  const vpH = Number(viewport?.height) || 720;
+  const centerY = rect.top + rect.height / 2;
+  const distNorm = Math.min(1.5, Math.abs(centerY - vpH / 2) / Math.max(1, vpH / 2));
+  return Math.max(0.15, 1.15 - distNorm * 0.75);
+}
+
 /**
- * Smart primary <video> picker (avoids sidebar ads and tiny feed previews):
- * 1. Prefer visible, in-viewport videos currently playing (!paused && !ended && readyState >= 2),
- *    choosing largest rendered area if multiple are playing.
- * 2. Otherwise pick the largest visible, in-viewport video with width >= 160 && height >= 90.
- * 3. Fallback: largest visible video with width > 0 && height > 0.
+ * Smart center-weighted primary <video> picker (avoids sidebar ads & snap neighbors):
+ * Scores visible in-viewport videos by intersection area * vertical-center proximity,
+ * preferring currently playing videos (!paused && !ended && readyState >= 2).
  */
 export function findPrimaryVideo(videos = [], viewport = { width: 1280, height: 720 }) {
   const list = Array.from(videos || []);
@@ -50,12 +65,15 @@ export function findPrimaryVideo(videos = [], viewport = { width: 1280, height: 
       const area = rect.width * rect.height;
       const visible = rect.width > 0 && rect.height > 0;
       const inVp = isInViewport(rect, viewport);
+      const intersectArea = getIntersectionArea(rect, viewport);
+      const centerWeight = getCenterProximityScore(rect, viewport);
+      const score = intersectArea * centerWeight;
       const playing =
         Boolean(video) &&
         !video.paused &&
         !video.ended &&
         (Number(video.readyState) || 0) >= 2;
-      return { video, rect, area, visible, inVp, playing };
+      return { video, rect, area, visible, inVp, playing, score };
     })
     .filter((item) => item.visible);
 
@@ -63,7 +81,7 @@ export function findPrimaryVideo(videos = [], viewport = { width: 1280, height: 
 
   const playingInVp = measured
     .filter((item) => item.inVp && item.playing)
-    .sort((a, b) => b.area - a.area);
+    .sort((a, b) => b.score - a.score);
   if (playingInVp.length > 0) return playingInVp[0].video;
 
   const largeInVp = measured
@@ -73,11 +91,62 @@ export function findPrimaryVideo(videos = [], viewport = { width: 1280, height: 
         item.rect.width >= MIN_FALLBACK_VIDEO_WIDTH &&
         item.rect.height >= MIN_FALLBACK_VIDEO_HEIGHT
     )
-    .sort((a, b) => b.area - a.area);
+    .sort((a, b) => b.score - a.score);
   if (largeInVp.length > 0) return largeInVp[0].video;
 
   measured.sort((a, b) => b.area - a.area);
   return measured[0].video;
+}
+
+const MUTE_LABEL_RE = /\b(mute|unmute|audio|sound|volume)\b/i;
+const MUTE_EXCLUDE_RE = /\b(original audio|audio page|use audio|soundtrack|audio clip)\b/i;
+
+export function getControlLabel(el) {
+  if (!el) return "";
+  const parts = [];
+  if (typeof el.getAttribute === "function") {
+    const aria = el.getAttribute("aria-label");
+    const title = el.getAttribute("title");
+    if (aria) parts.push(aria);
+    if (title) parts.push(title);
+  }
+  if (typeof el.querySelector === "function") {
+    const svgTitle = el.querySelector("svg title");
+    const svgAria = el.querySelector("svg[aria-label]");
+    if (svgTitle?.textContent) parts.push(svgTitle.textContent);
+    if (svgAria?.getAttribute) {
+      const sa = svgAria.getAttribute("aria-label");
+      if (sa) parts.push(sa);
+    }
+  }
+  return parts.join(" ").replace(/\s+/g, " ").trim();
+}
+
+export function isMuteControlCandidate(el) {
+  if (!el) return false;
+  const tag = String(el.tagName || "").toUpperCase();
+  if (tag === "A") return false;
+  const role = typeof el.getAttribute === "function" ? String(el.getAttribute("role") || "").toLowerCase() : "";
+  if (tag !== "BUTTON" && role !== "button") return false;
+  const label = getControlLabel(el);
+  if (!label) return false;
+  if (MUTE_EXCLUDE_RE.test(label)) return false;
+  if (!MUTE_LABEL_RE.test(label)) return false;
+  const rect = getRect(el);
+  return rect.width > 0 && rect.height > 0;
+}
+
+export function findNativeMuteButton(candidates = []) {
+  for (const el of candidates) {
+    if (isMuteControlCandidate(el)) return el;
+  }
+  return null;
+}
+
+export function shouldSkipIdempotentMute(action, isCurrentlyMuted) {
+  if (action === "mute" && isCurrentlyMuted === true) return true;
+  if (action === "unmute" && isCurrentlyMuted === false) return true;
+  return false;
 }
 
 /**

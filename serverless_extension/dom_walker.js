@@ -159,18 +159,18 @@
    * @param {Element} el
    * @returns {boolean}
    */
-  function isVisible(el) {
+  function getVisibilityWithRect(el) {
     if (!el.isConnected || el.hasAttribute("hidden")) {
-      return false;
+      return { visible: false, rect: null };
     }
     if (el.closest('[hidden], [aria-hidden="true"]')) {
-      return false;
+      return { visible: false, rect: null };
     }
     if (
       typeof el.checkVisibility === "function" &&
       !el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })
     ) {
-      return false;
+      return { visible: false, rect: null };
     }
     const style = window.getComputedStyle(el);
     if (
@@ -178,10 +178,14 @@
       style.visibility === "hidden" ||
       parseFloat(style.opacity) === 0
     ) {
-      return false;
+      return { visible: false, rect: null };
     }
     const rect = el.getBoundingClientRect();
-    return rect.width > 0 && rect.height > 0;
+    return { visible: rect.width > 0 && rect.height > 0, rect };
+  }
+
+  function isVisible(el) {
+    return getVisibilityWithRect(el).visible;
   }
 
   function normalizeHref(rawHref) {
@@ -539,30 +543,95 @@
     return summaries;
   }
 
+  const REPEATED_FEED_LABEL_RE = /^(like|unlike|comment|comments|share|save|unsave|bookmark|mute|unmute|follow|following|audio is muted|toggle mute)$/i;
+
+  function rectsIntersectViewport(rect, vw, vh) {
+    const iw = Math.max(0, Math.min(vw, rect.right) - Math.max(0, rect.left));
+    const ih = Math.max(0, Math.min(vh, rect.bottom) - Math.max(0, rect.top));
+    return iw > 0 && ih > 0;
+  }
+
+  function rankAndDedupeFeedCandidates(candidates, vw, vh) {
+    const inVpFeedLabels = new Set();
+    for (const item of candidates) {
+      if (!item.inViewport) continue;
+      const role = item.role || "";
+      if (item.tag === "button" || role === "button") {
+        const key = String(item.name || "").trim().toLowerCase();
+        if (key && REPEATED_FEED_LABEL_RE.test(key)) {
+          inVpFeedLabels.add(key);
+        }
+      }
+    }
+
+    const filtered = candidates.filter((item) => {
+      if (item.inViewport) return true;
+      const role = item.role || "";
+      if (item.tag === "button" || role === "button") {
+        const key = String(item.name || "").trim().toLowerCase();
+        if (key && inVpFeedLabels.has(key)) {
+          return false;
+        }
+      }
+      return true;
+    });
+
+    const centerY = vh / 2;
+    filtered.sort((a, b) => {
+      // In-viewport controls strictly ahead of offscreen preloaded cards
+      if (a.inViewport !== b.inViewport) {
+        return a.inViewport ? -1 : 1;
+      }
+      // Prioritize controls inside/closer to centered active card inside the viewport
+      if (a.inViewport && a.activeCardDist !== b.activeCardDist) {
+        if (Math.abs(a.activeCardDist - b.activeCardDist) > 120) {
+          return a.activeCardDist - b.activeCardDist;
+        }
+      }
+      const dy = Math.round(a.rect.top) - Math.round(b.rect.top);
+      if (Math.abs(dy) > 8) {
+        return dy;
+      }
+      return Math.round(a.rect.left) - Math.round(b.rect.left);
+    });
+    return filtered;
+  }
+
   /**
    * Build a full PageState snapshot from the current DOM.
    */
   function extractPageState() {
     pruneDisconnected();
     const now = Date.now();
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 720;
+    const vpCenterY = vh / 2;
     const matched = querySelectorAllDeep(document, INTERACTIVE_SELECTOR);
 
     // Collect visible elements, deduplicating repeated <a> links with identical normalized href.
-    const candidates = [];
+    const rawCandidates = [];
     const bestLinkByHref = new Map();
 
     for (const el of matched) {
-      if (el.closest?.('[data-skydive-ignore="true"]') || !isVisible(el)) {
+      if (el.closest?.('[data-skydive-ignore="true"]')) {
+        continue;
+      }
+      const vis = getVisibilityWithRect(el);
+      if (!vis.visible || !vis.rect) {
         continue;
       }
 
       const tag = el.tagName.toLowerCase();
+      const role = resolveRole(el);
       const name = computeAccessibleName(el);
-      const rect = el.getBoundingClientRect();
+      const rect = vis.rect;
+      const inViewport = rectsIntersectViewport(rect, vw, vh);
+      const activeCardDist = Math.abs(rect.top + rect.height / 2 - vpCenterY);
       const href = tag === "a" ? normalizeHref(el.getAttribute("href")) : null;
 
       if (tag === "a" && href) {
         const score =
+          (inViewport ? 5000 : 0) +
           (el.id === "video-title" ? 1000 : 0) +
           (name ? name.length : 0);
         const existing = bestLinkByHref.get(href);
@@ -571,30 +640,26 @@
             existing.el = el;
             existing.name = name;
             existing.rect = rect;
+            existing.inViewport = inViewport;
+            existing.activeCardDist = activeCardDist;
             existing.score = score;
           }
           continue;
         }
-        const entry = { el, tag, name, rect, href, score };
+        const entry = { el, tag, role, name, rect, inViewport, activeCardDist, href, score };
         bestLinkByHref.set(href, entry);
-        candidates.push(entry);
+        rawCandidates.push(entry);
       } else {
-        candidates.push({ el, tag, name, rect, href: null, score: 0 });
+        rawCandidates.push({ el, tag, role, name, rect, inViewport, activeCardDist, href: null, score: 0 });
       }
     }
 
-    // Order visually top-to-bottom, then left-to-right.
-    candidates.sort((a, b) => {
-      const dy = Math.round(a.rect.top) - Math.round(b.rect.top);
-      if (Math.abs(dy) > 8) {
-        return dy;
-      }
-      return Math.round(a.rect.left) - Math.round(b.rect.left);
-    });
+    // Sort in-viewport controls first, prioritize active viewport center, and drop offscreen duplicate feed buttons.
+    const candidates = rankAndDedupeFeedCandidates(rawCandidates, vw, vh);
 
     const elements = {};
     for (const item of candidates) {
-      const { el, tag, name, rect, href } = item;
+      const { el, tag, role, name, rect, inViewport, href } = item;
       const uid = getOrAssignUid(el);
       const sensitive = isSensitiveElement(el);
       const inputType =
@@ -606,12 +671,13 @@
         uid,
         nav_gen: navGen,
         tag,
-        role: resolveRole(el),
+        role,
         name,
         input_type: inputType,
         placeholder: rawPlaceholder ? sanitizeText(rawPlaceholder) : null,
         href,
         in_main: inMain,
+        in_viewport: inViewport,
         visible: true,
         enabled: isEnabled(el),
         sensitive,
@@ -725,6 +791,7 @@
     getDeepActiveElement,
     computeAccessibleName,
     resolveRole,
+    rankAndDedupeFeedCandidates,
     getNavGen: () => navGen,
     getDocId: () => docId,
   };

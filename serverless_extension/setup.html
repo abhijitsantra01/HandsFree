@@ -197,13 +197,20 @@
         </div>
 
         <div class="actions-row">
-          <button id="train-voice-btn" class="primary" type="button">Train My Voice (15s)</button>
+          <button id="train-voice-btn" class="primary" type="button">Train My Voice</button>
+          <button id="retrain-voice-btn" class="secondary hidden" type="button">Start Over</button>
+          <button id="cancel-train-btn" class="secondary hidden" type="button">Cancel</button>
           <button id="test-voice-btn" class="secondary" type="button" disabled>Test Voice Lock</button>
           <button id="clear-voice-btn" class="danger" type="button" disabled>Clear Voiceprint</button>
         </div>
 
         <div id="trainer-box" class="trainer-box hidden">
-          <div id="trainer-step" class="trainer-step">Step 1 of 4</div>
+          <div class="round-steps" id="round-steps" aria-label="Training rounds">
+            <span class="round-chip" id="round-chip-0">1 / 3</span>
+            <span class="round-chip" id="round-chip-1">2 / 3</span>
+            <span class="round-chip" id="round-chip-2">3 / 3</span>
+          </div>
+          <div id="trainer-step" class="trainer-step">Round 1 of 3 — Normal Desk Voice</div>
           <div id="trainer-prompt" class="trainer-prompt">Preparing microphone...</div>
           <div class="meter-track" title="Live mic volume">
             <div id="trainer-meter-fill" class="meter-fill"></div>

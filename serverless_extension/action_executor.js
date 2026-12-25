@@ -341,40 +341,74 @@
     });
   }
 
+  function isVerticalSnapStyle(style) {
+    if (!style) return false;
+    const snap = String(style.scrollSnapType || "").toLowerCase();
+    return Boolean(snap && snap !== "none" && (snap.includes("y") || snap.includes("both")));
+  }
+
   function findScrollableContainer(direction, targetHint = "auto") {
     const hint = String(targetHint || "auto").toLowerCase();
-    const isHorizontal = direction === "left" || direction === "right";
+    const normDir = direction === "next" ? "down" : direction === "previous" ? "up" : direction;
+    const isHorizontal = normDir === "left" || normDir === "right";
     if (hint === "page") return null;
 
-    const isScrollable = (el) => {
-      if (!el || el === document.body || el === document.documentElement) return false;
-      const rect = el.getBoundingClientRect();
-      if (rect.width < 120 || rect.height < 120) return false;
-      const style = getComputedStyle(el);
-      const ov = isHorizontal ? style.overflowX : style.overflowY;
-      if (!/(auto|scroll|overlay)/i.test(ov)) return false;
-      return isHorizontal
+    const inspectScrollable = (el) => {
+      if (!el || el === document.body || el === document.documentElement) return null;
+      // Cheap geometry filter BEFORE getComputedStyle() / getBoundingClientRect() to prevent layout thrashing.
+      const hasOverflow = isHorizontal
         ? el.scrollWidth > el.clientWidth + 8
         : el.scrollHeight > el.clientHeight + 8;
+      if (!hasOverflow) return null;
+      if (el.clientWidth < 120 || el.clientHeight < 120) return null;
+      const style = getComputedStyle(el);
+      const ov = isHorizontal ? style.overflowX : style.overflowY;
+      if (!/(auto|scroll|overlay)/i.test(ov)) return null;
+      return style;
     };
 
+    // Fast path: walk up ancestors (~14 parents) from activeElement or centered playing <video> first.
     if (hint === "active" || hint === "auto") {
-      let cur = document.activeElement;
-      while (cur && cur !== document.body && cur !== document.documentElement) {
-        if (isScrollable(cur)) {
-          if (hint === "active") return cur;
-          break;
+      const startNodes = [];
+      if (document.activeElement) startNodes.push(document.activeElement);
+      if (hint === "auto") {
+        const vpH = window.innerHeight || 720;
+        const videos = document.querySelectorAll("video");
+        let bestVideo = null;
+        let bestDist = Infinity;
+        for (const v of videos) {
+          if (v.paused || v.ended || v.readyState < 2) continue;
+          const r = v.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0 || r.bottom <= 0 || r.top >= vpH) continue;
+          const dist = Math.abs(r.top + r.height / 2 - vpH / 2);
+          if (dist < bestDist) {
+            bestDist = dist;
+            bestVideo = v;
+          }
         }
-        cur = cur.parentElement;
+        if (bestVideo) startNodes.unshift(bestVideo);
       }
-      if (hint === "active" && cur && isScrollable(cur)) return cur;
+      for (const start of startNodes) {
+        let cur = start;
+        for (let depth = 0; cur && cur !== document.body && cur !== document.documentElement && depth < 14; depth += 1) {
+          const style = inspectScrollable(cur);
+          if (style) {
+            if (hint === "active" || (!isHorizontal && isVerticalSnapStyle(style))) {
+              return cur;
+            }
+          }
+          cur = cur.parentElement;
+        }
+      }
     }
 
     const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 720;
     const candidates = [];
     const nodes = document.querySelectorAll("main, [role='main'], [role='region'], aside, nav, div, section");
     for (const el of nodes) {
-      if (!isScrollable(el)) continue;
+      const style = inspectScrollable(el);
+      if (!style) continue;
       const r = el.getBoundingClientRect();
       const area = r.width * r.height;
       const centerX = r.left + r.width / 2;
@@ -386,6 +420,9 @@
       let score = area;
       if (el.tagName === "MAIN" || el.getAttribute("role") === "main") score *= 1.3;
       if (hint === "sidebar" && isSide) score *= 1.5;
+      if (!isHorizontal && isVerticalSnapStyle(style) && area >= vw * vh * 0.25) {
+        score *= 3.0;
+      }
       candidates.push({ el, score });
     }
 
@@ -395,12 +432,27 @@
   }
 
   function scrollPage(params) {
-    const direction = (params?.direction || "down").toLowerCase();
-    const amount = Number.isFinite(params?.amount) ? Math.abs(Number(params.amount)) : 500;
+    const rawDir = String(params?.direction || "down").toLowerCase();
+    const direction = rawDir === "next" ? "down" : rawDir === "previous" ? "up" : rawDir;
+    const hasExplicitSmallAmount =
+      Number.isFinite(params?.amount) && Number(params.amount) > 0 && Number(params.amount) < 350;
+    const rawAmount = Number.isFinite(params?.amount) ? Math.abs(Number(params.amount)) : 500;
     const target = String(params?.target || "auto").toLowerCase();
 
     const container = findScrollableContainer(direction, target);
     const scroller = container || document.scrollingElement || document.documentElement;
+    const isSnap =
+      isVerticalSnapStyle(scroller && getComputedStyle(scroller)) ||
+      isVerticalSnapStyle(document.documentElement && getComputedStyle(document.documentElement)) ||
+      isVerticalSnapStyle(document.body && getComputedStyle(document.body));
+    const useSnapStep =
+      isSnap &&
+      !hasExplicitSmallAmount &&
+      (direction === "down" || direction === "up");
+    const stepSize = useSnapStep
+      ? Math.max(300, Math.round((scroller?.clientHeight || window.innerHeight || 720) * 0.92))
+      : rawAmount;
+
     const beforeTop = scroller.scrollTop;
     const beforeLeft = scroller.scrollLeft;
 
@@ -412,13 +464,17 @@
         : document.documentElement?.scrollHeight || document.body?.scrollHeight || 0;
       container ? (container.scrollTop = max) : window.scrollTo({ top: max, behavior: "instant" });
     } else if (direction === "up") {
-      container ? (container.scrollTop -= amount) : window.scrollBy({ top: -amount, behavior: "instant" });
+      container
+        ? container.scrollBy({ top: -stepSize, behavior: "instant" })
+        : window.scrollBy({ top: -stepSize, behavior: "instant" });
     } else if (direction === "left") {
-      container ? (container.scrollLeft -= amount) : window.scrollBy({ left: -amount, behavior: "instant" });
+      container ? (container.scrollLeft -= stepSize) : window.scrollBy({ left: -stepSize, behavior: "instant" });
     } else if (direction === "right") {
-      container ? (container.scrollLeft += amount) : window.scrollBy({ left: amount, behavior: "instant" });
+      container ? (container.scrollLeft += stepSize) : window.scrollBy({ left: stepSize, behavior: "instant" });
     } else {
-      container ? (container.scrollTop += amount) : window.scrollBy({ top: amount, behavior: "instant" });
+      container
+        ? container.scrollBy({ top: stepSize, behavior: "instant" })
+        : window.scrollBy({ top: stepSize, behavior: "instant" });
     }
 
     const afterTop = scroller.scrollTop;
@@ -426,9 +482,11 @@
     const moved = afterTop !== beforeTop || afterLeft !== beforeLeft;
 
     return makeResponse(true, null, null, {
-      direction,
+      direction: rawDir,
       target,
       container_type: container ? container.tagName.toLowerCase() : "window",
+      is_snap: isSnap,
+      step_size: stepSize,
       moved,
       before_top: Math.round(beforeTop),
       after_top: Math.round(afterTop),
@@ -459,6 +517,7 @@
     clickElement,
     typeText,
     scrollPage,
+    findScrollableContainer,
     getFocusedInputInfo,
   };
 })();

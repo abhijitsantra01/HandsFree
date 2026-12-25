@@ -13,6 +13,7 @@ export const DEFAULT_VERIFY_MAX_WAIT_MS = 1800;
 export const DEFAULT_WAKE_VERIFY_HOLD_MS = 320;
 export const DEFAULT_WAKE_VERIFY_MAX_WAIT_MS = 950;
 export const DEFAULT_WAKE_RECHECK_INTERVAL_FRAMES = 2; // ~64 ms incremental re-check
+export const DEFAULT_WAKE_TRAILING_SILENCE_FRAMES = 10; // ~320 ms trailing silence before audioStreamEnd
 export const DEFAULT_BARGE_IN_VERIFY_HOLD_MS = 320;
 export const PRE_ROLL_FRAMES = 16; // 16 * 32 ms = 512 ms
 export const DEFAULT_PLAYBACK_TAIL_MS = 120;
@@ -70,6 +71,7 @@ export class VadGate {
     this._preRoll = [];
     this._wakeOnsetBuffer = [];
     this._wakeConsecutiveCount = 0;
+    this._wakeRecentHits = [];
     this._bargeInBuffer = [];
     this._bargeInConsecutiveCount = 0;
     this.inSpeech = false;
@@ -93,7 +95,7 @@ export class VadGate {
    * work identically in LISTENING and SLEEPING instead of clamping to 0.015.
    * Restores base thresholds when no valid voiceProfile is present.
    */
-  applyVoiceProfile(voiceProfile) {
+  applyVoiceProfile(voiceProfile, { voiceLockActive = true } = {}) {
     const rec = Number(voiceProfile?.recommendedRmsThreshold);
     const hasRec = Number.isFinite(rec) && rec > 0;
     const rawFloor = Number(voiceProfile?.noiseFloorRms);
@@ -101,17 +103,17 @@ export class VadGate {
 
     if (hasRec || hasNoiseFloor) {
       const effectiveRec = hasRec ? rec : 0.004;
-      const noiseFloor = hasNoiseFloor ? rawFloor : 0.0007;
+      const noiseFloor = Math.max(0.0001, hasNoiseFloor ? rawFloor : 0.0007);
       const calibrated =
         !hasNoiseFloor && hasRec && effectiveRec > this.baseThreshold
           ? effectiveRec
-          : Math.max(noiseFloor * 3.0, Math.min(effectiveRec, 0.006), 0.003);
-      const wakeCalibrated =
+          : Math.max(noiseFloor * 3.0, Math.min(effectiveRec * 0.75, 0.003), 0.001);
+      const wakeLocked =
         !hasNoiseFloor && hasRec && effectiveRec > this.baseWakeThreshold
           ? effectiveRec
-          : Math.max(noiseFloor * 3.2, Math.min(effectiveRec, 0.008), 0.0032);
+          : Math.max(noiseFloor * 3.5, Math.min(effectiveRec * 0.85, 0.0032), 0.0012);
       this.threshold = calibrated;
-      this.wakeThreshold = wakeCalibrated;
+      this.wakeThreshold = voiceLockActive ? wakeLocked : Math.max(wakeLocked, 0.003);
     } else {
       this.threshold = this.baseThreshold;
       this.wakeThreshold = this.baseWakeThreshold;
@@ -147,6 +149,7 @@ export class VadGate {
   resetWakeState() {
     this._wakeConsecutiveCount = 0;
     this._wakeOnsetBuffer = [];
+    this._wakeRecentHits = [];
   }
 
   resetAll(now = null) {
@@ -166,28 +169,54 @@ export class VadGate {
    * Buffers pre-roll and sustained onset frames; returns { wakeTriggered, frames }
    * when consecutive speech frames meet wakeConsecutiveFrames.
    */
-  processWakeFrame(pcmInt16, now = null) {
+  processWakeFrame(pcmInt16, now = null, { minThreshold = null, allowSoftOnset = false } = {}) {
     const current = now !== null ? now : this._timeFn();
     if (this.isMicGated(current)) {
       this._wakeConsecutiveCount = 0;
       this._wakeOnsetBuffer = [];
+      this._wakeRecentHits = [];
       return { wakeTriggered: false, energy: 0, frames: [] };
     }
 
+    const effectiveThreshold =
+      minThreshold !== null && Number.isFinite(Number(minThreshold))
+        ? Math.max(this.wakeThreshold, Number(minThreshold))
+        : this.wakeThreshold;
     const energy = this._scoreFrame(pcmInt16);
-    const detected = energy >= this.wakeThreshold;
+    const detected = energy >= effectiveThreshold;
+    const strongDetected = energy >= effectiveThreshold * 1.5;
+
+    this._wakeRecentHits.push(detected ? 1 : 0);
+    if (this._wakeRecentHits.length > 4) {
+      this._wakeRecentHits.shift();
+    }
+    const recentHitCount = this._wakeRecentHits.reduce((acc, v) => acc + v, 0);
+
     if (detected) {
       this._wakeConsecutiveCount += 1;
       this._wakeOnsetBuffer.push(pcmInt16);
-      if (this._wakeConsecutiveCount >= this.wakeConsecutiveFrames) {
+      const consecutiveTrigger = this._wakeConsecutiveCount >= this.wakeConsecutiveFrames;
+      const softOnsetTrigger =
+        allowSoftOnset &&
+        ((strongDetected && this._wakeConsecutiveCount >= 2) ||
+          recentHitCount >= Math.min(3, this.wakeConsecutiveFrames));
+      if (consecutiveTrigger || softOnsetTrigger) {
         const frames = [...this._preRoll, ...this._wakeOnsetBuffer];
         this._preRoll = [];
         this._wakeOnsetBuffer = [];
         this._wakeConsecutiveCount = 0;
+        this._wakeRecentHits = [];
         this.inSpeech = true;
         this.lastSpeechAt = current;
         return { wakeTriggered: true, energy, frames };
       }
+      return { wakeTriggered: false, energy, frames: [] };
+    }
+
+    // Allow a single brief 32 ms dip inside a 4-frame onset window when Voice Lock guards verification.
+    if (allowSoftOnset && this._wakeOnsetBuffer.length > 0 && recentHitCount > 0 && this._wakeOnsetBuffer.length < 4) {
+      this._wakeConsecutiveCount = 0;
+      this._wakeOnsetBuffer.push(pcmInt16);
       return { wakeTriggered: false, energy, frames: [] };
     }
 
@@ -521,19 +550,23 @@ function pcmChunkToFloat32(chunk) {
 export function prepareWakeFlushFrames(
   frames,
   threshold = DEFAULT_RMS_THRESHOLD,
-  { maxTrailingSilenceFrames = 8, inspectTailFrames = 8 } = {}
+  {
+    maxTrailingSilenceFrames = DEFAULT_WAKE_TRAILING_SILENCE_FRAMES,
+    inspectTailFrames = DEFAULT_WAKE_TRAILING_SILENCE_FRAMES,
+  } = {}
 ) {
   if (!Array.isArray(frames) || frames.length === 0) {
     return { frames: [], shouldSendStreamEnd: false, trimmedCount: 0 };
   }
-  const inspectStart = Math.max(0, frames.length - Math.max(1, inspectTailFrames));
-  let tailHasSpeech = false;
-  for (let i = inspectStart; i < frames.length; i += 1) {
+  const reqQuietFrames = Math.max(1, inspectTailFrames);
+  let trailingQuietCount = 0;
+  for (let i = frames.length - 1; i >= 0; i -= 1) {
     if (computeInt16Rms(frames[i]) >= threshold) {
-      tailHasSpeech = true;
       break;
     }
+    trailingQuietCount += 1;
   }
+  const hasCompletedSilenceTail = trailingQuietCount >= reqQuietFrames;
   let lastSpeechIdx = -1;
   for (let i = frames.length - 1; i >= 0; i -= 1) {
     if (computeInt16Rms(frames[i]) >= threshold) {
@@ -545,14 +578,14 @@ export function prepareWakeFlushFrames(
     const keepStart = Math.max(0, frames.length - Math.max(0, maxTrailingSilenceFrames));
     return {
       frames: frames.slice(keepStart),
-      shouldSendStreamEnd: true,
+      shouldSendStreamEnd: hasCompletedSilenceTail,
       trimmedCount: keepStart,
     };
   }
   const keepEnd = Math.min(frames.length, lastSpeechIdx + 1 + Math.max(0, maxTrailingSilenceFrames));
   return {
     frames: frames.slice(0, keepEnd),
-    shouldSendStreamEnd: !tailHasSpeech,
+    shouldSendStreamEnd: hasCompletedSilenceTail,
     trimmedCount: frames.length - keepEnd,
   };
 }
@@ -665,7 +698,7 @@ export class WakeStandbyGate {
         return { action: "hold", bufferedFrames: [], result: null, verifyFrameCount: 0, onsetStarted: false, energy: 0, lockActive: true };
       }
 
-      const wakeEvt = this.vadGate.processWakeFrame(frame);
+      const wakeEvt = this.vadGate.processWakeFrame(frame, null, { allowSoftOnset: true });
       if (wakeEvt.wakeTriggered && !manualStop) {
         const onsetCount = Math.max(1, this.vadGate.wakeConsecutiveFrames || DEFAULT_WAKE_CONSECUTIVE_FRAMES);
         this.verifying = true;
@@ -681,7 +714,8 @@ export class WakeStandbyGate {
       return { action: "idle", bufferedFrames: [], result: null, verifyFrameCount: 0, onsetStarted: false, energy: wakeEvt.energy, lockActive: true };
     }
 
-    const wakeEvt = this.vadGate.processWakeFrame(frame);
+    // Open-VAD wake (Voice Lock OFF): enforce a firmer 0.0030 floor so faint clicks don't trigger.
+    const wakeEvt = this.vadGate.processWakeFrame(frame, null, { minThreshold: 0.003 });
     if (wakeEvt.wakeTriggered && !manualStop) {
       const bufferedFrames = wakeEvt.frames.slice(-this.maxQueueFrames);
       return { action: "wake", bufferedFrames, result: null, verifyFrameCount: bufferedFrames.length, onsetStarted: true, energy: wakeEvt.energy, lockActive: false };

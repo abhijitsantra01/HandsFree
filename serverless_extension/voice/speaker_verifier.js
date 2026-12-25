@@ -343,21 +343,112 @@ function computePeakFrameRms(phraseArrays) {
   return peakRms;
 }
 
-export function enrollVoiceProfile({ noisePcm, speechSamples = [], sampleRate = SAMPLE_RATE } = {}) {
-  const noiseArr = toFloat32Samples(noisePcm);
-  const noiseRmsValues = [];
-  for (let start = 0; start + FFT_SIZE <= noiseArr.length; start += FFT_SIZE) {
-    let sumSq = 0;
-    for (let i = start; i < start + FFT_SIZE; i += 1) {
-      const s = noiseArr[i];
-      sumSq += s * s;
+export const MIN_ROUND_VOICED_FRAMES = 10;
+
+function computeNoiseFloor(noiseInputs) {
+  const arrays = (Array.isArray(noiseInputs) ? noiseInputs : [noiseInputs])
+    .filter(Boolean)
+    .map((n) => toFloat32Samples(n));
+  const rmsValues = [];
+  for (const noiseArr of arrays) {
+    for (let start = 0; start + FFT_SIZE <= noiseArr.length; start += FFT_SIZE) {
+      let sumSq = 0;
+      for (let i = start; i < start + FFT_SIZE; i += 1) {
+        const s = noiseArr[i];
+        sumSq += s * s;
+      }
+      rmsValues.push(Math.sqrt(sumSq / FFT_SIZE));
     }
-    noiseRmsValues.push(Math.sqrt(sumSq / FFT_SIZE));
   }
-  noiseRmsValues.sort((a, b) => a - b);
-  const noiseMedian = percentile(noiseRmsValues, 0.5);
-  const noiseP90 = percentile(noiseRmsValues, 0.9);
-  const noiseFloorRms = round(0.5 * (noiseMedian + noiseP90), 5);
+  if (rmsValues.length === 0) return 0;
+  rmsValues.sort((a, b) => a - b);
+  const noiseMedian = percentile(rmsValues, 0.5);
+  const noiseP90 = percentile(rmsValues, 0.9);
+  return round(0.5 * (noiseMedian + noiseP90), 5);
+}
+
+function trimOutlierFrames(voiced) {
+  if (!Array.isArray(voiced) || voiced.length < 40) return voiced;
+  // Drop top/bottom 5% RMS outliers first (accidental desk bumps / silent dips).
+  const byRms = voiced.slice().sort((a, b) => a.rms - b.rms);
+  const dropCount = Math.floor(byRms.length * 0.05);
+  const rmsTrimmed = byRms.slice(dropCount, byRms.length - dropCount);
+  if (rmsTrimmed.length < 24) return rmsTrimmed;
+
+  // Drop top 5% MFCC Euclidean distance outliers (cough / throat clear).
+  const mean = new Array(NUM_MFCC).fill(0);
+  for (const f of rmsTrimmed) {
+    for (let i = 0; i < NUM_MFCC; i += 1) mean[i] += f.mfcc[i];
+  }
+  for (let i = 0; i < NUM_MFCC; i += 1) mean[i] /= rmsTrimmed.length;
+
+  const withDist = rmsTrimmed.map((f) => {
+    let d2 = 0;
+    for (let i = 0; i < NUM_MFCC; i += 1) {
+      const d = f.mfcc[i] - mean[i];
+      d2 += d * d;
+    }
+    return { f, d2 };
+  });
+  withDist.sort((a, b) => a.d2 - b.d2);
+  const mfccDrop = Math.floor(withDist.length * 0.05);
+  const kept = withDist.slice(0, withDist.length - mfccDrop).map((x) => x.f);
+  return kept.length >= MIN_ENROLL_VOICED_FRAMES ? kept : rmsTrimmed;
+}
+
+/**
+ * Lightweight per-round speech quality check used by setup.js during 3-round training.
+ */
+export function evaluateRoundSample(
+  speechSamples = [],
+  noisePcm = null,
+  sampleRate = SAMPLE_RATE,
+  { minVoicedFrames = MIN_ROUND_VOICED_FRAMES } = {}
+) {
+  const noiseFloorRms = computeNoiseFloor(noisePcm);
+  const phraseArrays = speechSamples.map((phrase) => toFloat32Samples(phrase));
+  const peakRms = computePeakFrameRms(phraseArrays);
+  if (peakRms < 0.001) {
+    return {
+      ok: false,
+      voicedFrameCount: 0,
+      peakRms: round(peakRms, 5),
+      noiseFloorRms,
+      error: `Microphone audio is silent (peak RMS ${peakRms.toFixed(3)}) — check your mic or unmute.`,
+    };
+  }
+  const effectiveThreshold = Math.max(noiseFloorRms * 1.6, Math.min(0.004, peakRms * 0.22));
+  const voiced = [];
+  for (const arr of phraseArrays) {
+    voiced.push(...collectVoicedFrames(arr, noiseFloorRms, sampleRate, effectiveThreshold));
+  }
+  if (voiced.length < minVoicedFrames) {
+    return {
+      ok: false,
+      voicedFrameCount: voiced.length,
+      peakRms: round(peakRms, 5),
+      noiseFloorRms,
+      error: `Not enough clear speech in this round (voiced=${voiced.length}/${minVoicedFrames}, peak=${peakRms.toFixed(4)}). Speak slightly closer and retry.`,
+    };
+  }
+  return {
+    ok: true,
+    voicedFrameCount: voiced.length,
+    peakRms: round(peakRms, 5),
+    noiseFloorRms,
+  };
+}
+
+export function enrollVoiceProfile({
+  noisePcm = null,
+  noiseSamples = null,
+  speechSamples = [],
+  sampleRate = SAMPLE_RATE,
+  rounds = 1,
+} = {}) {
+  const noiseSource =
+    Array.isArray(noiseSamples) && noiseSamples.length > 0 ? noiseSamples : noisePcm;
+  const noiseFloorRms = computeNoiseFloor(noiseSource);
 
   const phraseArrays = speechSamples.map((phrase) => toFloat32Samples(phrase));
   const speechPeakRms = computePeakFrameRms(phraseArrays);
@@ -372,7 +463,7 @@ export function enrollVoiceProfile({ noisePcm, speechSamples = [], sampleRate = 
   }
 
   const effectiveThreshold = Math.max(noiseFloorRms * 1.6, Math.min(0.004, speechPeakRms * 0.22));
-  const voiced = [];
+  let voiced = [];
   for (const arr of phraseArrays) {
     voiced.push(...collectVoicedFrames(arr, noiseFloorRms, sampleRate, effectiveThreshold));
   }
@@ -386,6 +477,9 @@ export function enrollVoiceProfile({ noisePcm, speechSamples = [], sampleRate = 
       noiseFloorRms,
     };
   }
+
+  // Outlier trimming when enough pooled frames exist (protects against bumps/throat clears).
+  voiced = trimOutlierFrames(voiced);
 
   const speechRmsValues = voiced.map((f) => f.rms).sort((a, b) => a - b);
   const medianSpeechRms = percentile(speechRmsValues, 0.5);
@@ -437,7 +531,84 @@ export function enrollVoiceProfile({ noisePcm, speechSamples = [], sampleRate = 
       f0Min,
       f0Max,
       bandRatioMean: round(bandRatioSum / voiced.length, 4),
+      rounds: Math.max(1, Math.round(Number(rounds) || 1)),
     },
+  };
+}
+
+/**
+ * Exact incremental pooling of a newly trained single round into an existing voiceProfile.
+ * Uses parallel-variance combination so multi-round accuracy scales cleanly across
+ * separate sessions without storing raw PCM audio in chrome.storage.local.
+ */
+export function mergeVoiceProfiles(existingProfile, newProfile, { maxRounds = 3 } = {}) {
+  if (!existingProfile || !Array.isArray(existingProfile.mfccMean) || existingProfile.mfccMean.length !== NUM_MFCC) {
+    return newProfile;
+  }
+  if (!newProfile || !Array.isArray(newProfile.mfccMean) || newProfile.mfccMean.length !== NUM_MFCC) {
+    return existingProfile;
+  }
+  const n1 = Math.max(1, Number(existingProfile.voicedFrameCount) || 1);
+  const n2 = Math.max(1, Number(newProfile.voicedFrameCount) || 1);
+  const total = n1 + n2;
+  const w1 = n1 / total;
+  const w2 = n2 / total;
+
+  const mfccMean = new Array(NUM_MFCC);
+  const mfccStd = new Array(NUM_MFCC);
+  for (let i = 0; i < NUM_MFCC; i += 1) {
+    const m1 = Number(existingProfile.mfccMean[i]) || 0;
+    const m2 = Number(newProfile.mfccMean[i]) || 0;
+    const s1 = Math.max(0.5, Number(existingProfile.mfccStd?.[i]) || 0.5);
+    const s2 = Math.max(0.5, Number(newProfile.mfccStd?.[i]) || 0.5);
+    const m = w1 * m1 + w2 * m2;
+    const variance = w1 * (s1 * s1 + (m1 - m) * (m1 - m)) + w2 * (s2 * s2 + (m2 - m) * (m2 - m));
+    mfccMean[i] = round(m, 4);
+    mfccStd[i] = round(Math.max(0.5, Math.sqrt(variance)), 4);
+  }
+
+  const f0MinCandidates = [Number(existingProfile.f0Min), Number(newProfile.f0Min)].filter((v) => v > 0);
+  const f0MaxCandidates = [Number(existingProfile.f0Max), Number(newProfile.f0Max)].filter((v) => v > 0);
+  const f0Median = round(
+    w1 * (Number(existingProfile.f0Median) || 0) + w2 * (Number(newProfile.f0Median) || 0),
+    1
+  );
+  const f0Min = f0MinCandidates.length > 0 ? round(Math.min(...f0MinCandidates), 1) : 0;
+  const f0Max = f0MaxCandidates.length > 0 ? round(Math.max(...f0MaxCandidates), 1) : 0;
+
+  const prevRounds = Math.max(1, Math.round(Number(existingProfile.rounds) || 1));
+  const noiseFloorRms = round(
+    (Number(existingProfile.noiseFloorRms || 0) * prevRounds + Number(newProfile.noiseFloorRms || 0)) /
+      (prevRounds + 1),
+    5
+  );
+  const recommendedRmsThreshold = round(
+    Math.max(
+      noiseFloorRms * 1.8,
+      w1 * (Number(existingProfile.recommendedRmsThreshold) || 0.004) +
+        w2 * (Number(newProfile.recommendedRmsThreshold) || 0.004)
+    ),
+    5
+  );
+  const bandRatioMean = round(
+    w1 * (Number(existingProfile.bandRatioMean) || 0) + w2 * (Number(newProfile.bandRatioMean) || 0),
+    4
+  );
+
+  return {
+    version: 1,
+    createdAt: new Date().toISOString(),
+    sampleRate: Number(newProfile.sampleRate) || Number(existingProfile.sampleRate) || SAMPLE_RATE,
+    voicedFrameCount: total,
+    noiseFloorRms,
+    recommendedRmsThreshold,
+    mfccMean,
+    mfccStd,
+    f0Median,
+    f0Min,
+    f0Max,
+    bandRatioMean,
+    rounds: Math.min(maxRounds, prevRounds + 1),
   };
 }
 
@@ -479,8 +650,9 @@ export function verifyUtterance(
   const sampleRate = Number(voiceProfile.sampleRate) || SAMPLE_RATE;
   const samples = toFloat32Samples(pcmChunks);
   const utterancePeakRms = computePeakFrameRms([samples]);
-  const noiseFloor = Number(voiceProfile.noiseFloorRms) || 0.001;
-  const silenceFloor = Math.max(noiseFloor * 1.4, 0.002);
+  const noiseFloor = Math.max(0.0001, Number(voiceProfile.noiseFloorRms) || 0.0007);
+  const recThreshold = Number(voiceProfile.recommendedRmsThreshold) || 0.004;
+  const silenceFloor = Math.max(noiseFloor * 2.5, Math.min(recThreshold * 0.65, 0.0012), 0.0006);
 
   if (utterancePeakRms < silenceFloor) {
     return {
@@ -496,8 +668,7 @@ export function verifyUtterance(
     };
   }
 
-  const recThreshold = Number(voiceProfile.recommendedRmsThreshold) || 0.004;
-  const minRms = Math.max(noiseFloor * 1.5, Math.min(recThreshold, utterancePeakRms * 0.22));
+  const minRms = Math.max(noiseFloor * 1.6, Math.min(recThreshold * 0.8, utterancePeakRms * 0.25));
 
   // Extract frames once for two-pass voiced speech collection
   const allFrames = [];

@@ -502,6 +502,48 @@ async function setOverlaySuspended(tabId, suspended) {
   }
 }
 
+let lastReplyPillState = null;
+
+async function getTargetTabIdForReplyPill() {
+  try {
+    const activeTabs = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (typeof activeTabs?.[0]?.id === "number") return activeTabs[0].id;
+  } catch {
+    // Fallback to graph active tab.
+  }
+  const graphTabId = graphManager.graph.active_tab_id;
+  return typeof graphTabId === "number" ? graphTabId : null;
+}
+
+async function sendReplyPillToActiveTab(payload = {}) {
+  const hide = Boolean(payload.hide);
+  lastReplyPillState = hide ? null : { ...payload, updatedAt: Date.now() };
+  const tabId = await getTargetTabIdForReplyPill();
+  if (typeof tabId !== "number") return;
+  let theme = "dark";
+  try {
+    const cfg = await getConfig();
+    theme = cfg.theme === "light" ? "light" : "dark";
+  } catch {
+    // Default to dark theme.
+  }
+  try {
+    if (hide) {
+      await chrome.tabs.sendMessage(tabId, {
+        type: "SKYDIVE_REPLY_PILL",
+        hide: true,
+      });
+    } else {
+      await sendTabMessageWithEnsure(tabId, {
+        type: "SKYDIVE_REPLY_PILL",
+        payload: { ...payload, theme },
+      });
+    }
+  } catch {
+    // Ignore restricted pages (chrome://, Web Store) or closed tabs.
+  }
+}
+
 async function flushTabSnapshot(tabId, waitMs = 0) {
   if (waitMs > 0) {
     await new Promise((resolve) => setTimeout(resolve, waitMs));
@@ -561,13 +603,20 @@ export async function forwardPageAction(tabId, action, params = {}) {
         console.warn(`${LOG_PREFIX} CDP Enter fallback failed:`, cdpErr);
       }
     }
-    // Step B: Native CDP mouseWheel fallback when DOM scrolling did not move
-    // (e.g. canvas-rendered Google Docs, Sheets, Slides).
+    // Step B: CDP fallback only when instant DOM scroll did not move (zero 180ms wait or double-scroll).
     if (action === "scroll_page" && response?.success && response?.data?.moved === false) {
+      const isSnap = Boolean(response?.data?.is_snap);
+      const dir = String(params?.direction || "down").toLowerCase();
       const cfg = await getConfig();
       if (cfg.enableCdp && chrome.debugger) {
         try {
           await withDebugger(tabId, async (debuggee) => {
+            if (isSnap && (dir === "down" || dir === "next" || dir === "up" || dir === "previous")) {
+              const key = dir === "up" || dir === "previous" ? "ArrowUp" : "ArrowDown";
+              await cdpDispatchKey(debuggee, key);
+              response.data = { ...(response.data || {}), moved: true, method: `cdp_key_${key}` };
+              return;
+            }
             const vpRes = await cdpEvaluate(
               debuggee,
               `({ w: window.innerWidth || 1280, h: window.innerHeight || 720 })`
@@ -579,17 +628,19 @@ export async function forwardPageAction(tabId, action, params = {}) {
                 ? Math.round(vp.w * 0.14)
                 : Math.round(vp.w * 0.5);
             const y = Math.round(vp.h * 0.5);
+            const wheelAmount = isSnap ? Math.round(vp.h * 0.92) : params?.amount || 600;
+            const wheelDir = dir === "next" ? "down" : dir === "previous" ? "up" : dir;
             const wheelEvent = buildMouseWheelEvent({
               x,
               y,
-              direction: params?.direction || "down",
-              amount: params?.amount || 600,
+              direction: wheelDir,
+              amount: wheelAmount,
             });
             await chrome.debugger.sendCommand(debuggee, "Input.dispatchMouseEvent", wheelEvent);
+            response.data = { ...(response.data || {}), moved: true, method: "cdp_mouse_wheel" };
           });
-          response.data = { ...(response.data || {}), moved: true, method: "cdp_mouse_wheel" };
         } catch (wheelErr) {
-          console.warn(`${LOG_PREFIX} CDP mouseWheel fallback failed:`, wheelErr);
+          console.warn(`${LOG_PREFIX} CDP scroll fallback failed:`, wheelErr);
         }
       }
     }
@@ -617,19 +668,82 @@ async function executeMediaControlInMainWorld(mediaAction, rawValue) {
         const r = v.getBoundingClientRect();
         const visible = r.width > 0 && r.height > 0;
         const inVp = visible && r.right > 0 && r.bottom > 0 && r.left < vpW && r.top < vpH;
+        const interW = Math.max(0, Math.min(vpW, r.right) - Math.max(0, r.left));
+        const interH = Math.max(0, Math.min(vpH, r.bottom) - Math.max(0, r.top));
+        const centerY = r.top + r.height / 2;
+        const distNorm = Math.min(1.5, Math.abs(centerY - vpH / 2) / Math.max(1, vpH / 2));
+        const centerWeight = Math.max(0.15, 1.15 - distNorm * 0.75);
         const playing = !v.paused && !v.ended && v.readyState >= 2;
-        return { v, r, area: r.width * r.height, visible, inVp, playing };
+        return { v, r, area: r.width * r.height, score: interW * interH * centerWeight, visible, inVp, playing };
       })
       .filter((x) => x.visible);
     if (measured.length === 0) return null;
-    const playingInVp = measured.filter((x) => x.inVp && x.playing).sort((a, b) => b.area - a.area);
+    const playingInVp = measured.filter((x) => x.inVp && x.playing).sort((a, b) => b.score - a.score);
     if (playingInVp.length > 0) return playingInVp[0].v;
     const largeInVp = measured
       .filter((x) => x.inVp && x.r.width >= 160 && x.r.height >= 90)
-      .sort((a, b) => b.area - a.area);
+      .sort((a, b) => b.score - a.score);
     if (largeInVp.length > 0) return largeInVp[0].v;
     measured.sort((a, b) => b.area - a.area);
     return measured[0].v;
+  };
+
+  const getYtPlayer = (video) => {
+    if (!/(^|\.)(youtube\.com|youtu\.be)$/i.test(location.hostname)) return null;
+    return (
+      video?.closest?.(".html5-video-player, #shorts-player, #movie_player") ||
+      document.querySelector("#shorts-player, #movie_player, .html5-video-player") ||
+      null
+    );
+  };
+
+  const findActiveCardMuteBtn = (video) => {
+    const muteRe = /\b(mute|unmute|audio|sound|volume)\b/i;
+    const excludeRe = /\b(original audio|audio page|use audio|soundtrack|audio clip)\b/i;
+    const vpW = window.innerWidth || 1280;
+    const vpH = window.innerHeight || 720;
+    let node = video?.parentElement || null;
+    for (let depth = 0; node && node !== document.body && node !== document.documentElement && depth < 10; depth += 1) {
+      const nr = node.getBoundingClientRect();
+      if (nr.width > vpW * 1.15 && nr.height > vpH * 1.15 && depth > 2) break;
+      const btns = node.querySelectorAll('button, [role="button"]');
+      for (const btn of btns) {
+        if (btn.tagName === "A") continue;
+        const aria = btn.getAttribute("aria-label") || "";
+        const title = btn.getAttribute("title") || "";
+        const svgTitle = btn.querySelector("svg title")?.textContent || "";
+        const svgAria = btn.querySelector("svg[aria-label]")?.getAttribute("aria-label") || "";
+        const label = `${aria} ${title} ${svgTitle} ${svgAria}`.replace(/\s+/g, " ").trim();
+        if (!label || excludeRe.test(label) || !muteRe.test(label)) continue;
+        const br = btn.getBoundingClientRect();
+        if (br.width > 0 && br.height > 0 && br.bottom > 0 && br.top < vpH) {
+          return btn;
+        }
+      }
+      node = node.parentElement;
+    }
+    return null;
+  };
+
+  const clickNativeButton = (btn) => {
+    if (!btn) return false;
+    try {
+      btn.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true }));
+      btn.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+      btn.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, cancelable: true }));
+      btn.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true }));
+      btn.click();
+      return true;
+    } catch {
+      try { btn.click(); return true; } catch { return false; }
+    }
+  };
+
+  const readMuteState = (video, ytPlayer) => {
+    if (ytPlayer && typeof ytPlayer.isMuted === "function") {
+      try { return Boolean(ytPlayer.isMuted()); } catch {}
+    }
+    return Boolean(video?.muted);
   };
 
   if (mediaAction === "set_quality") {
@@ -817,28 +931,59 @@ async function executeMediaControlInMainWorld(mediaAction, rawValue) {
     return { ok: true, previous_time: Math.round(prev * 10) / 10, current_time: Math.round(v.currentTime * 10) / 10 };
   }
 
-  if (mediaAction === "set_volume") {
+  if (mediaAction === "set_volume" || mediaAction === "volume_up" || mediaAction === "volume_down") {
     const v = getPrimaryVideo();
     if (!v) return { ok: false, error: "No visible video element found." };
-    const prevPct = Math.round((v.volume ?? 1) * 100);
+    const ytPlayer = getYtPlayer(v);
+    const prevPct =
+      ytPlayer && typeof ytPlayer.getVolume === "function"
+        ? Math.round(Number(ytPlayer.getVolume()) || 0)
+        : Math.round((v.volume ?? 1) * 100);
     let nextPct = prevPct;
-    if (reqLower === "up" || reqLower === "louder" || reqLower === "increase") nextPct = prevPct + 15;
-    else if (reqLower === "down" || reqLower === "quieter" || reqLower === "decrease") nextPct = prevPct - 15;
-    else {
+    if (mediaAction === "volume_up" || reqLower === "up" || reqLower === "louder" || reqLower === "increase") {
+      nextPct = prevPct + 15;
+    } else if (mediaAction === "volume_down" || reqLower === "down" || reqLower === "quieter" || reqLower === "decrease") {
+      nextPct = prevPct - 15;
+    } else {
       const parsed = parseFloat(reqLower.replace("%", ""));
       if (Number.isNaN(parsed)) return { ok: false, error: `Invalid volume value: ${reqLower}` };
       nextPct = parsed;
     }
     nextPct = Math.max(0, Math.min(100, Math.round(nextPct)));
-    v.volume = nextPct / 100;
-    if (nextPct > 0) v.muted = false;
-    const player = document.querySelector(".html5-video-player, #movie_player");
-    if (player && typeof player.setVolume === "function") {
+
+    // Tier 1: YouTube / Shorts Player API
+    if (ytPlayer && typeof ytPlayer.setVolume === "function") {
       try {
-        player.setVolume(nextPct);
+        if (nextPct > 0 && readMuteState(v, ytPlayer) && typeof ytPlayer.unMute === "function") {
+          ytPlayer.unMute();
+        } else if (nextPct === 0 && typeof ytPlayer.mute === "function") {
+          ytPlayer.mute();
+        }
+        ytPlayer.setVolume(nextPct);
+        return {
+          ok: true,
+          previous_volume: prevPct,
+          volume: nextPct,
+          muted: readMuteState(v, ytPlayer),
+          method: "youtube_player_api",
+        };
       } catch {}
     }
-    return { ok: true, previous_volume: prevPct, volume: nextPct, muted: v.muted };
+
+    // Tier 2: Unmute via active SPA native button before raising volume from muted
+    if (nextPct > 0 && v.muted) {
+      const muteBtn = findActiveCardMuteBtn(v);
+      if (muteBtn) {
+        clickNativeButton(muteBtn);
+        if (v.muted) await new Promise((r) => setTimeout(r, 20));
+      }
+    }
+
+    // Tier 3: Plain HTML5 volume + volumechange event
+    v.volume = nextPct / 100;
+    if (nextPct > 0 && v.muted) v.muted = false;
+    v.dispatchEvent(new Event("volumechange", { bubbles: true }));
+    return { ok: true, previous_volume: prevPct, volume: nextPct, muted: v.muted, method: "html5_volumechange" };
   }
 
   if (mediaAction === "captions") {
@@ -973,16 +1118,66 @@ async function executeMediaControlInMainWorld(mediaAction, rawValue) {
 
   const v = getPrimaryVideo();
   if (!v) return { ok: false, error: "No visible video element found." };
-  if (mediaAction === "play") await v.play();
-  else if (mediaAction === "pause") v.pause();
-  else if (mediaAction === "toggle" || mediaAction === "toggle_play") {
-    if (v.paused) await v.play();
-    else v.pause();
+  const ytPlayer = getYtPlayer(v);
+
+  if (mediaAction === "play") {
+    if (ytPlayer && typeof ytPlayer.playVideo === "function") {
+      try { ytPlayer.playVideo(); return { ok: true, paused: false, muted: readMuteState(v, ytPlayer), method: "youtube_player_api" }; } catch {}
+    }
+    await v.play();
+    return { ok: true, paused: v.paused, muted: v.muted, method: "html5" };
   }
-  else if (mediaAction === "mute") v.muted = true;
-  else if (mediaAction === "unmute") v.muted = false;
-  else return { ok: false, error: `Unsupported media action: ${mediaAction}` };
-  return { ok: true, paused: v.paused, muted: v.muted };
+  if (mediaAction === "pause") {
+    if (ytPlayer && typeof ytPlayer.pauseVideo === "function") {
+      try { ytPlayer.pauseVideo(); return { ok: true, paused: true, muted: readMuteState(v, ytPlayer), method: "youtube_player_api" }; } catch {}
+    }
+    v.pause();
+    return { ok: true, paused: v.paused, muted: v.muted, method: "html5" };
+  }
+  if (mediaAction === "toggle" || mediaAction === "toggle_play") {
+    if (v.paused) {
+      if (ytPlayer && typeof ytPlayer.playVideo === "function") {
+        try { ytPlayer.playVideo(); return { ok: true, paused: false, muted: readMuteState(v, ytPlayer), method: "youtube_player_api" }; } catch {}
+      }
+      await v.play();
+    } else {
+      if (ytPlayer && typeof ytPlayer.pauseVideo === "function") {
+        try { ytPlayer.pauseVideo(); return { ok: true, paused: true, muted: readMuteState(v, ytPlayer), method: "youtube_player_api" }; } catch {}
+      }
+      v.pause();
+    }
+    return { ok: true, paused: v.paused, muted: v.muted, method: "html5" };
+  }
+  if (mediaAction === "mute" || mediaAction === "unmute") {
+    const wantMuted = mediaAction === "mute";
+    const curMuted = readMuteState(v, ytPlayer);
+    // Idempotent: no-op if already in desired mute state
+    if (curMuted === wantMuted) {
+      return { ok: true, muted: curMuted, unchanged: true, method: "idempotent_noop" };
+    }
+    // Tier 1: YouTube / Shorts Player API
+    if (ytPlayer && typeof ytPlayer.mute === "function" && typeof ytPlayer.unMute === "function") {
+      try {
+        if (wantMuted) ytPlayer.mute();
+        else ytPlayer.unMute();
+        return { ok: true, muted: readMuteState(v, ytPlayer), method: "youtube_player_api" };
+      } catch {}
+    }
+    // Tier 2: SPA active-card native Mute/Unmute button
+    const muteBtn = findActiveCardMuteBtn(v);
+    if (muteBtn) {
+      clickNativeButton(muteBtn);
+      if (v.muted !== wantMuted) await new Promise((r) => setTimeout(r, 20));
+      if (v.muted === wantMuted) {
+        return { ok: true, muted: v.muted, method: "native_button" };
+      }
+    }
+    // Tier 3: Plain HTML5 fallback + volumechange event
+    v.muted = wantMuted;
+    v.dispatchEvent(new Event("volumechange", { bubbles: true }));
+    return { ok: true, muted: v.muted, method: "html5_volumechange" };
+  }
+  return { ok: false, error: `Unsupported media action: ${mediaAction}` };
 }
 
 /**
@@ -4151,6 +4346,18 @@ async function executeTool(name, args = {}) {
   }
   try {
     const res = await toolRegistry.dispatch(name, args);
+    if (res && typeof res === "object" && res.status === "confirmation_required" && res.confirmation_id) {
+      const promptText = String(res.prompt || res.message || `Allow ${name.replace(/_/g, " ")}?`).trim();
+      sendReplyPillToActiveTab({
+        mode: "confirm",
+        confirmationId: res.confirmation_id,
+        text: promptText,
+        actionLabel: name.replace(/_/g, " "),
+      }).catch(() => {});
+    } else if (name === "confirm_action") {
+      // Dismiss pinned permission pill whether approved via voice or button click.
+      sendReplyPillToActiveTab({ hide: true }).catch(() => {});
+    }
     if (retrySig) {
       if (res?.success === false || res?.ok === false || res?.status === "error") {
         // Preflight rejections stop immediately on attempt 1 without locking recovery calls.
@@ -4591,6 +4798,32 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
+  if (message?.type === "SHOW_REPLY_PILL") {
+    const text = String(message.text || "").trim();
+    if (text) {
+      // Never let a streaming reply clobber an active pinned permission confirmation.
+      const pendingEntries = Array.from(toolRegistry._pendingConfirmations.entries());
+      if (pendingEntries.length > 0) {
+        const [cid, info] = pendingEntries[pendingEntries.length - 1];
+        sendReplyPillToActiveTab({
+          mode: "confirm",
+          confirmationId: cid,
+          text,
+          actionLabel: String(info?.tool || "action").replace(/_/g, " "),
+        }).catch(() => {});
+      } else {
+        sendReplyPillToActiveTab({
+          mode: "reply",
+          text,
+          isStreaming: Boolean(message.isStreaming),
+          turnComplete: Boolean(message.turnComplete),
+        }).catch(() => {});
+      }
+    }
+    sendResponse({ ok: true });
+    return false;
+  }
+
   if (message?.type === "GET_PENDING_CONFIRMATION") {
     const pendingEntries = Array.from(toolRegistry._pendingConfirmations.entries());
     if (pendingEntries.length === 0) {
@@ -4611,6 +4844,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.type === "RESOLVE_CONFIRMATION") {
     const cid = message.confirmation_id;
     const approved = Boolean(message.approved);
+    sendReplyPillToActiveTab({ hide: true }).catch(() => {});
     if (!approved) {
       toolRegistry._pendingConfirmations.delete(cid);
       sendResponse({ ok: true, status: "cancelled" });

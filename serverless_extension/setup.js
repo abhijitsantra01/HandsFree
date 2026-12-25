@@ -10,6 +10,8 @@ import {
 import {
   SAMPLE_RATE as VOICE_SAMPLE_RATE,
   enrollVoiceProfile,
+  evaluateRoundSample,
+  mergeVoiceProfiles,
   verifyUtterance,
 } from "./voice/speaker_verifier.js";
 
@@ -42,9 +44,17 @@ const voiceLockPill = document.getElementById("voice-lock-pill");
 const voiceLockEnabledInput = document.getElementById("voice-lock-enabled");
 const voiceLockStrictnessSelect = document.getElementById("voice-lock-strictness");
 const trainVoiceBtn = document.getElementById("train-voice-btn");
+const retrainVoiceBtn = document.getElementById("retrain-voice-btn");
+const cancelTrainBtn = document.getElementById("cancel-train-btn");
 const testVoiceBtn = document.getElementById("test-voice-btn");
 const clearVoiceBtn = document.getElementById("clear-voice-btn");
 const trainerBox = document.getElementById("trainer-box");
+const roundStepsEl = document.getElementById("round-steps");
+const roundChipEls = [
+  document.getElementById("round-chip-0"),
+  document.getElementById("round-chip-1"),
+  document.getElementById("round-chip-2"),
+];
 const trainerStepEl = document.getElementById("trainer-step");
 const trainerPromptEl = document.getElementById("trainer-prompt");
 const trainerMeterFill = document.getElementById("trainer-meter-fill");
@@ -54,35 +64,28 @@ const testResultEl = document.getElementById("test-result");
 const testBadgeEl = document.getElementById("test-badge");
 const testMetricsEl = document.getElementById("test-metrics");
 
+const MAX_TRAINING_ROUNDS = 3;
 let currentVoiceProfile = null;
 let trainingInProgress = false;
+let trainingCancelled = false;
+let activeAbortCapture = null;
 
-const TRAINING_STEPS = [
-  {
-    key: "noise",
-    durationMs: 2000,
-    label: "Step 1 of 4 — Room Noise Calibration (2s)",
-    prompt: "Stay silent — calibrating your room noise...",
-  },
-  {
-    key: "phrase1",
-    durationMs: 3500,
-    label: "Step 2 of 4 — Read aloud (3.5s)",
-    prompt: "“Open YouTube and scroll down the page”",
-  },
-  {
-    key: "phrase2",
-    durationMs: 3500,
-    label: "Step 3 of 4 — Read aloud (3.5s)",
-    prompt: "“Update the student salary in Google Sheets”",
-  },
-  {
-    key: "phrase3",
-    durationMs: 3500,
-    label: "Step 4 of 4 — Read aloud (3.5s)",
-    prompt: "“Stop everything and cancel the active task”",
-  },
-];
+function getTrainedRoundCount(profile = currentVoiceProfile) {
+  if (!profile) return 0;
+  return Math.max(1, Math.min(MAX_TRAINING_ROUNDS, Math.round(Number(profile.rounds) || 1)));
+}
+
+function updateRoundChips(activeIdx, failedIdx = -1) {
+  const doneCount = getTrainedRoundCount();
+  for (let i = 0; i < roundChipEls.length; i += 1) {
+    const chip = roundChipEls[i];
+    if (!chip) continue;
+    chip.classList.remove("active", "done", "err");
+    if (i < doneCount) chip.classList.add("done");
+    else if (i === failedIdx) chip.classList.add("err");
+    else if (i === activeIdx) chip.classList.add("active");
+  }
+}
 
 function setVoiceMsg(text, isError = false) {
   voiceLockMsg.textContent = text;
@@ -96,11 +99,20 @@ function updateVoiceLockUi(cfg) {
   if (currentVoiceProfile) {
     const frames = Number(currentVoiceProfile.voicedFrameCount) || 0;
     const floor = Number(currentVoiceProfile.noiseFloorRms || 0).toFixed(4);
-    setPill(voiceLockPill, `Trained · ${frames} frames · Noise floor ${floor}`, "ok");
+    const doneRounds = getTrainedRoundCount(currentVoiceProfile);
+    setPill(voiceLockPill, `Trained · ${doneRounds}/${MAX_TRAINING_ROUNDS} · ${frames} frames · Noise ${floor}`, "ok");
+    if (doneRounds < MAX_TRAINING_ROUNDS) {
+      trainVoiceBtn.textContent = `Improve Accuracy (${doneRounds + 1}/${MAX_TRAINING_ROUNDS})`;
+    } else {
+      trainVoiceBtn.textContent = "Retrain Voice (3/3)";
+    }
+    retrainVoiceBtn?.classList.toggle("hidden", doneRounds >= MAX_TRAINING_ROUNDS || trainingInProgress);
     testVoiceBtn.disabled = trainingInProgress;
     clearVoiceBtn.disabled = trainingInProgress;
   } else {
     setPill(voiceLockPill, "Not Trained", "warn");
+    trainVoiceBtn.textContent = "Train My Voice";
+    retrainVoiceBtn?.classList.add("hidden");
     testVoiceBtn.disabled = true;
     clearVoiceBtn.disabled = true;
   }
@@ -179,13 +191,27 @@ async function captureAudioSegments(segments, onProgress) {
     await ctx.resume().catch(() => {});
   }
 
+  let cancelled = false;
+  activeAbortCapture = () => {
+    cancelled = true;
+  };
   const results = [];
   try {
     for (let sIdx = 0; sIdx < segments.length; sIdx += 1) {
+      if (cancelled || trainingCancelled) {
+        const err = new Error("TRAINING_CANCELLED");
+        err.cancelled = true;
+        throw err;
+      }
       const seg = segments[sIdx];
       activeChunks = [];
       const started = performance.now();
       while (true) {
+        if (cancelled || trainingCancelled) {
+          const err = new Error("TRAINING_CANCELLED");
+          err.cancelled = true;
+          throw err;
+        }
         const elapsed = performance.now() - started;
         const pct = Math.min(100, (elapsed / seg.durationMs) * 100);
         const meterPct = Math.min(100, Math.round(latestRms * 1200));
@@ -196,6 +222,7 @@ async function captureAudioSegments(segments, onProgress) {
       results.push(downsampleTo16k(activeChunks, ctx.sampleRate));
     }
   } finally {
+    activeAbortCapture = null;
     try { processor.disconnect(); } catch {}
     try { source.disconnect(); } catch {}
     try { gain.disconnect(); } catch {}
@@ -386,50 +413,199 @@ voiceLockStrictnessSelect.addEventListener("change", async () => {
   setVoiceMsg(`Strictness set to ${strictness}.`);
 });
 
-trainVoiceBtn.addEventListener("click", async () => {
-  if (trainingInProgress) return;
+const TRAINING_ROUNDS = [
+  {
+    title: "Round 1 of 3 — Normal Desk Voice",
+    segments: [
+      {
+        key: "noise",
+        durationMs: 1500,
+        label: "Round 1 / 3 · Quiet Room Calibration (1.5s)",
+        prompt: "Stay silent — calibrating your room noise...",
+      },
+      {
+        key: "phrase1",
+        durationMs: 3200,
+        label: "Round 1 / 3 · Normal Desk Voice (1/2)",
+        prompt: "“Open YouTube and scroll down the page”",
+      },
+      {
+        key: "phrase2",
+        durationMs: 3200,
+        label: "Round 1 / 3 · Normal Desk Voice (2/2)",
+        prompt: "“Pause this video and lower the volume”",
+      },
+    ],
+  },
+  {
+    title: "Round 2 of 3 — Short Crisp Commands",
+    segments: [
+      {
+        key: "phrase1",
+        durationMs: 3000,
+        label: "Round 2 / 3 · Short Crisp Commands (1/2)",
+        prompt: "“Next reel, mute audio, like this post”",
+      },
+      {
+        key: "phrase2",
+        durationMs: 3000,
+        label: "Round 2 / 3 · Short Crisp Commands (2/2)",
+        prompt: "“Close this tab and stop everything”",
+      },
+    ],
+  },
+  {
+    title: "Round 3 of 3 — Relaxed / Quieter Tone",
+    segments: [
+      {
+        key: "noise",
+        durationMs: 1500,
+        label: "Round 3 / 3 · Room Noise Check (1.5s)",
+        prompt: "Stay silent — verifying background noise...",
+      },
+      {
+        key: "phrase1",
+        durationMs: 3200,
+        label: "Round 3 / 3 · Relaxed / Quieter Tone (1/2)",
+        prompt: "“Unmute the video and turn volume up”",
+      },
+      {
+        key: "phrase2",
+        durationMs: 3200,
+        label: "Round 3 / 3 · Relaxed / Quieter Tone (2/2)",
+        prompt: "“Scroll up and open my settings”",
+      },
+    ],
+  },
+];
+
+function finishTrainingUi() {
+  trainingInProgress = false;
+  activeAbortCapture = null;
+  trainVoiceBtn.disabled = false;
+  cancelTrainBtn?.classList.add("hidden");
+  trainerBox.classList.add("hidden");
+  trainerMeterFill.style.width = "0%";
+  trainerProgressFill.style.width = "0%";
+  const doneRounds = getTrainedRoundCount();
+  retrainVoiceBtn?.classList.toggle("hidden", !currentVoiceProfile || doneRounds >= MAX_TRAINING_ROUNDS);
+  testVoiceBtn.disabled = !currentVoiceProfile;
+  clearVoiceBtn.disabled = !currentVoiceProfile;
+}
+
+async function runSingleTrainingRound({ startFresh = false } = {}) {
+  const existingRounds = startFresh ? 0 : getTrainedRoundCount(currentVoiceProfile);
+  const targetRoundIdx = existingRounds < MAX_TRAINING_ROUNDS ? existingRounds : 0;
+  const shouldReplace = startFresh || existingRounds >= MAX_TRAINING_ROUNDS || !currentVoiceProfile;
+  const round = TRAINING_ROUNDS[targetRoundIdx];
+
   trainingInProgress = true;
+  trainingCancelled = false;
   trainVoiceBtn.disabled = true;
+  retrainVoiceBtn?.classList.add("hidden");
   testVoiceBtn.disabled = true;
   clearVoiceBtn.disabled = true;
+  cancelTrainBtn?.classList.remove("hidden");
+  roundStepsEl?.classList.remove("hidden");
   trainerBox.classList.remove("hidden");
   testResultEl.classList.add("hidden");
   setVoiceMsg("");
+  updateRoundChips(targetRoundIdx);
 
   try {
-    const segments = await captureAudioSegments(TRAINING_STEPS, ({ seg, pct, meterPct }) => {
+    const captured = await captureAudioSegments(round.segments, ({ seg, pct, meterPct }) => {
       trainerStepEl.textContent = seg.label;
       trainerPromptEl.textContent = seg.prompt;
       trainerMeterFill.style.width = `${meterPct}%`;
       trainerProgressFill.style.width = `${pct.toFixed(1)}%`;
     });
-    const [noisePcm, phrase1, phrase2, phrase3] = segments;
+
+    const noiseSamples = [];
+    const speechSamples = [];
+    for (let i = 0; i < round.segments.length; i += 1) {
+      if (round.segments[i].key === "noise") noiseSamples.push(captured[i]);
+      else speechSamples.push(captured[i]);
+    }
+
+    const fallbackNoise = currentVoiceProfile?.noiseFloorRms
+      ? null
+      : new Float32Array(1024);
+    const check = evaluateRoundSample(
+      speechSamples,
+      noiseSamples.length > 0 ? noiseSamples : fallbackNoise,
+      VOICE_SAMPLE_RATE
+    );
+    if (!check.ok) {
+      updateRoundChips(-1, targetRoundIdx);
+      setVoiceMsg(check.error || "Not enough clear speech — click to retry this round.", true);
+      finishTrainingUi();
+      return;
+    }
+
     const enrolled = enrollVoiceProfile({
-      noisePcm,
-      speechSamples: [phrase1, phrase2, phrase3],
+      noiseSamples: noiseSamples.length > 0 ? noiseSamples : null,
+      speechSamples,
       sampleRate: VOICE_SAMPLE_RATE,
+      rounds: 1,
     });
     if (!enrolled.ok) {
       setVoiceMsg(enrolled.error || "Voice enrollment failed.", true);
-    } else {
-      await persistVoiceSettings({
-        voiceProfile: enrolled.voiceProfile,
-        voiceLockEnabled: true,
-      });
+      finishTrainingUi();
+      return;
+    }
+
+    // Preserve previous noiseFloorRms when Round 2 has no silence segment.
+    const roundProfile =
+      noiseSamples.length === 0 && currentVoiceProfile
+        ? { ...enrolled.voiceProfile, noiseFloorRms: currentVoiceProfile.noiseFloorRms }
+        : enrolled.voiceProfile;
+    const nextProfile = shouldReplace
+      ? roundProfile
+      : mergeVoiceProfiles(currentVoiceProfile, roundProfile, { maxRounds: MAX_TRAINING_ROUNDS });
+
+    await persistVoiceSettings({
+      voiceProfile: nextProfile,
+      voiceLockEnabled: true,
+    });
+
+    const savedRounds = getTrainedRoundCount(nextProfile);
+    if (savedRounds < MAX_TRAINING_ROUNDS) {
       setVoiceMsg(
-        `Voice trained! ${enrolled.voiceProfile.voicedFrameCount} voiced frames saved and Voice Lock enabled.`
+        `Saved (${savedRounds}/${MAX_TRAINING_ROUNDS})! Voice Lock is ready — optionally click "Improve Accuracy" to add another round.`
+      );
+    } else {
+      setVoiceMsg(
+        `Max accuracy reached (3/3 rounds · ${nextProfile.voicedFrameCount} voiced frames saved)!`
       );
     }
+    finishTrainingUi();
   } catch (err) {
-    setVoiceMsg(err?.message || "Microphone capture failed during training.", true);
-  } finally {
-    trainingInProgress = false;
-    trainVoiceBtn.disabled = false;
-    trainerBox.classList.add("hidden");
-    trainerMeterFill.style.width = "0%";
-    trainerProgressFill.style.width = "0%";
-    testVoiceBtn.disabled = !currentVoiceProfile;
-    clearVoiceBtn.disabled = !currentVoiceProfile;
+    if (err?.cancelled || trainingCancelled) {
+      setVoiceMsg("Voice training cancelled.");
+    } else {
+      setVoiceMsg(err?.message || "Microphone capture failed during training.", true);
+    }
+    finishTrainingUi();
+  }
+}
+
+trainVoiceBtn.addEventListener("click", async () => {
+  if (trainingInProgress) return;
+  await runSingleTrainingRound({ startFresh: false });
+});
+
+retrainVoiceBtn?.addEventListener("click", async () => {
+  if (trainingInProgress) return;
+  await runSingleTrainingRound({ startFresh: true });
+});
+
+cancelTrainBtn?.addEventListener("click", () => {
+  trainingCancelled = true;
+  if (typeof activeAbortCapture === "function") {
+    activeAbortCapture();
+  } else {
+    finishTrainingUi();
+    setVoiceMsg("Voice training cancelled.");
   }
 });
 
@@ -440,6 +616,7 @@ testVoiceBtn.addEventListener("click", async () => {
   testVoiceBtn.disabled = true;
   clearVoiceBtn.disabled = true;
   trainerBox.classList.remove("hidden");
+  roundStepsEl?.classList.add("hidden");
   setVoiceMsg("");
 
   try {

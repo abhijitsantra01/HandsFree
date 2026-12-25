@@ -1083,6 +1083,45 @@ body.setup-page {
   margin-bottom: 4px;
 }
 
+.round-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.round-chip {
+  display: inline-flex;
+  align-items: center;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  font-weight: 500;
+  padding: 3px 8px;
+  border-radius: var(--radius-full);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+  background: transparent;
+}
+
+.round-chip.active {
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+}
+
+.round-chip.done {
+  color: var(--ok-text);
+  border-color: var(--ok-border);
+  background: var(--ok-tint);
+}
+
+.round-chip.err {
+  color: var(--err-text);
+  border-color: var(--err-border);
+  background: var(--err-tint);
+}
+
 .trainer-prompt {
   font-size: 14px;
   font-weight: 500;

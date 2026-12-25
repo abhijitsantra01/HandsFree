@@ -6,6 +6,7 @@
 import { clampSleepTimeoutSec, getConfig, normalizeVoiceLockStrictness } from "./core/config.js";
 import { resolveModelChain, resolveModelConfig } from "./voice/model_catalog.js";
 import {
+  DEFAULT_WAKE_TRAILING_SILENCE_FRAMES,
   DEFAULT_WAKE_VERIFY_HOLD_MS,
   DEFAULT_WAKE_VERIFY_MAX_WAIT_MS,
   PreLlmVoiceLockGate,
@@ -60,11 +61,50 @@ let workletSinkGain = null;
 let playbackCtx = null;
 let nextPlayTime = 0;
 const activeSources = new Set();
+let playbackGeneration = 0;
+let playbackSafetyTimer = null;
 
-// Tool deduplication & cancellation
+// Tool deduplication, per-turn loop breaker & cancellation
 const processedCallIds = new Set();
 const cancelledCallIds = new Set();
 let pendingToolCalls = 0;
+const EXECUTE_TOOL_TIMEOUT_MS = 20_000;
+const MAX_MUTATING_CALLS_PER_TURN = 4;
+const READ_ONLY_LOOP_EXEMPT_TOOLS = new Set([
+  "get_tab_count",
+  "get_all_tabs",
+  "get_active_tab",
+  "get_page_summary",
+  "read_page_content",
+  "find_elements",
+  "list_page_items",
+  "refresh_page_state",
+  "inspect_ax_tree",
+  "capture_viewport",
+  "read_code_lines",
+  "confirm_action",
+  "cancel_active_task",
+  "stop_listening",
+  "enter_sleep",
+]);
+const turnActionCounts = new Map();
+let turnMutatingCount = 0;
+
+function resetTurnLoopGuard() {
+  turnActionCounts.clear();
+  turnMutatingCount = 0;
+}
+
+function buildTurnActionSignature(toolName, args = {}) {
+  const safeArgs = args && typeof args === "object" ? args : {};
+  const keys = Object.keys(safeArgs).sort();
+  const normalized = {};
+  for (const k of keys) {
+    if (k === "confirmation_id") continue;
+    normalized[k] = safeArgs[k];
+  }
+  return `${toolName}:${JSON.stringify(normalized)}`;
+}
 
 // Deterministic silent-ack audio suppression & pre-tool/micro-blip hold gate
 let voiceResponseEnabled = true;
@@ -74,13 +114,51 @@ let shouldSuppressTurnAudio = false;
 let silentTurnLogged = false;
 let turnHasToolCall = false;
 let awaitingConfirmationReply = false;
+let turnReplyText = "";
+let lastSentReplyText = "";
+let lastSocketRecoveryLogAt = 0;
 const turnAudioHold = new TurnAudioHoldGate();
+
+function sanitizeReplyText(raw) {
+  return String(raw || "")
+    .replace(/[\u200B-\u200D\uFEFF\u3000]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function appendStreamingReplyText(prev, rawChunk) {
+  const raw = String(rawChunk || "").replace(/[\u200B-\u200D\uFEFF\u3000]+/g, " ");
+  if (!raw.trim()) return prev;
+  // Preserve Gemini's exact word-piece boundaries (avoid inserting spaces mid-word).
+  if (!prev) return raw.trimStart();
+  if (/^\s/.test(raw) || /\s$/.test(prev) || /^[.,!?;:)'"\]]/.test(raw)) {
+    return `${prev}${raw}`;
+  }
+  return `${prev}${raw}`;
+}
+
+function sendReplyPill(text, { isStreaming = false, turnComplete = false } = {}) {
+  const clean = sanitizeReplyText(text);
+  if (!clean) return;
+  if (!turnComplete && clean === lastSentReplyText) return;
+  lastSentReplyText = clean;
+  chrome.runtime
+    .sendMessage({
+      type: "SHOW_REPLY_PILL",
+      text: clean,
+      isStreaming: Boolean(isStreaming),
+      turnComplete: Boolean(turnComplete),
+    })
+    .catch(() => {});
+}
 
 function resetTurnAudioGate() {
   turnToolResults = [];
   shouldSuppressTurnAudio = false;
   silentTurnLogged = false;
   turnHasToolCall = false;
+  turnReplyText = "";
+  lastSentReplyText = "";
   turnAudioHold.reset();
 }
 
@@ -110,6 +188,8 @@ let pendingWakeFrames = [];
 let wakeSpeechEndedDuringConnect = false;
 let usedResumptionHandle = false;
 let speculativeActive = false;
+let speculativeConnecting = false;
+let speculativeEpoch = 0;
 let speculativeSetupReady = false;
 let speculativeCooldownUntil = 0;
 let sleepCheckTimer = null;
@@ -151,7 +231,7 @@ function applyVoiceLockConfig(cfg = {}) {
     strictness: voiceLockStrictness,
     voiceProfile,
   });
-  vadGate.applyVoiceProfile(voiceProfile);
+  vadGate.applyVoiceProfile(voiceProfile, { voiceLockActive: voiceLockGate.isActive() });
   wakeStandbyGate.reset();
   console.log(
     `[HandsFree Config ${ts()}] voiceLockEnabled=${voiceLockEnabled}, strictness=${voiceLockStrictness}, threshold=${vadGate.threshold.toFixed(4)}, wakeThreshold=${vadGate.wakeThreshold.toFixed(4)}, profile=${voiceProfile ? `${voiceProfile.voicedFrameCount || 0}f` : "none"}`
@@ -225,7 +305,33 @@ function sendJson(ws, payload) {
   return false;
 }
 
+function clearPlaybackSafetyTimer() {
+  if (playbackSafetyTimer !== null) {
+    clearTimeout(playbackSafetyTimer);
+    playbackSafetyTimer = null;
+  }
+}
+
+function schedulePlaybackSafetyTimer(gen, delayMs) {
+  clearPlaybackSafetyTimer();
+  playbackSafetyTimer = setTimeout(() => {
+    playbackSafetyTimer = null;
+    if (gen !== playbackGeneration) return;
+    if (activeSources.size > 0 || vadGate.isModelSpeaking) {
+      for (const src of activeSources) {
+        try {
+          src.stop();
+        } catch {}
+      }
+      activeSources.clear();
+      vadGate.setModelSpeaking(false);
+    }
+  }, Math.max(300, Math.ceil(delayMs) + 300));
+}
+
 function stopPlaybackImmediately() {
+  playbackGeneration += 1;
+  clearPlaybackSafetyTimer();
   for (const src of activeSources) {
     try {
       src.stop();
@@ -238,6 +344,22 @@ function stopPlaybackImmediately() {
     nextPlayTime = playbackCtx.currentTime;
   }
   vadGate.setModelSpeaking(false);
+}
+
+function isSessionCaptureActive() {
+  const st = sessionManager.state;
+  return (
+    st === SessionState.LISTENING ||
+    st === SessionState.CONNECTING ||
+    st === SessionState.RECONNECTING ||
+    st === SessionState.SLEEPING
+  );
+}
+
+function ensureCaptureContextRunning() {
+  if (captureCtx && captureCtx.state === "suspended" && isSessionCaptureActive()) {
+    captureCtx.resume().catch(() => {});
+  }
 }
 
 async function ensurePlaybackContext() {
@@ -256,7 +378,11 @@ async function ensurePlaybackContext() {
 }
 
 async function enqueuePcmAudio(base64Data, mimeType) {
+  const gen = playbackGeneration;
   const ctx = await ensurePlaybackContext();
+  if (gen !== playbackGeneration || !voiceResponseEnabled || !playbackCtx || playbackCtx.state !== "running") {
+    return;
+  }
   const rate = parsePcmRate(mimeType, OUTPUT_SAMPLE_RATE);
   const rawBytes = base64ToBytes(base64Data);
   const floatData = pcm16ToFloat32(rawBytes);
@@ -270,13 +396,17 @@ async function enqueuePcmAudio(base64Data, mimeType) {
   source.connect(ctx.destination);
 
   const startAt = Math.max(ctx.currentTime + 0.01, nextPlayTime);
-  nextPlayTime = startAt + buffer.duration;
+  const endAt = startAt + buffer.duration;
+  nextPlayTime = endAt;
   activeSources.add(source);
   vadGate.setModelSpeaking(true);
+  schedulePlaybackSafetyTimer(gen, Math.max(0, (endAt - ctx.currentTime) * 1000));
 
   source.onended = () => {
     activeSources.delete(source);
+    if (gen !== playbackGeneration) return;
     if (activeSources.size === 0) {
+      clearPlaybackSafetyTimer();
       vadGate.setModelSpeaking(false);
       // Clear post-playback tail immediately after a confirmation prompt so instant "Yes"/"No" is never clipped.
       if (awaitingConfirmationReply) {
@@ -340,6 +470,8 @@ function enterSleepMode(reason = "enter_sleep") {
   pendingWakeFrames = [];
   wakeSpeechEndedDuringConnect = false;
   speculativeActive = false;
+  speculativeConnecting = false;
+  speculativeEpoch = 0;
   speculativeSetupReady = false;
   awaitingConfirmationReply = false;
   sessionManager.enterSleep(reason);
@@ -355,8 +487,8 @@ function flushWakeAudioQueue(ws) {
   pendingWakeFrames = [];
   wakeSpeechEndedDuringConnect = false;
   const prepared = prepareWakeFlushFrames(rawFrames, vadGate.threshold, {
-    maxTrailingSilenceFrames: 8,
-    inspectTailFrames: 8,
+    maxTrailingSilenceFrames: DEFAULT_WAKE_TRAILING_SILENCE_FRAMES,
+    inspectTailFrames: DEFAULT_WAKE_TRAILING_SILENCE_FRAMES,
   });
   for (const frame of prepared.frames) {
     sendJson(ws, buildAudioChunkMessage(bytesToBase64(frame)));
@@ -390,6 +522,11 @@ async function startMicCapture(epoch) {
   }
 
   captureCtx = new AudioContext();
+  captureCtx.onstatechange = () => {
+    if (captureCtx && captureCtx.state === "suspended" && isSessionCaptureActive()) {
+      captureCtx.resume().catch(() => {});
+    }
+  };
   await captureCtx.audioWorklet.addModule(chrome.runtime.getURL("pcm_worklet.js"));
   micSource = captureCtx.createMediaStreamSource(micStream);
   workletNode = new AudioWorkletNode(captureCtx, "pcm-capture-processor");
@@ -439,6 +576,8 @@ async function startMicCapture(epoch) {
       if (wakeOut.action === "reject") {
         if (speculativeActive) {
           speculativeActive = false;
+          speculativeConnecting = false;
+          speculativeEpoch = 0;
           speculativeSetupReady = false;
           speculativeCooldownUntil = Date.now() + SPECULATIVE_COOLDOWN_MS;
           isIntentionalSleepClose = true;
@@ -466,6 +605,7 @@ async function startMicCapture(epoch) {
         return;
       }
       if (wakeOut.action === "wake") {
+        resetTurnLoopGuard();
         pendingWakeFrames = wakeOut.bufferedFrames.slice(-MAX_WAKE_QUEUE_FRAMES);
         wakeSpeechEndedDuringConnect = false;
         const r = wakeOut.result || {};
@@ -486,25 +626,38 @@ async function startMicCapture(epoch) {
           }
         );
         isIntentionalSleepClose = false;
+        ensureCaptureContextRunning();
         if (speculativeActive && speculativeSetupReady && socket && socket.readyState === WebSocket.OPEN) {
           speculativeActive = false;
+          speculativeConnecting = false;
+          speculativeEpoch = 0;
           speculativeSetupReady = false;
           setupComplete = true;
           reconnectAttempts = 0;
           clearReconnectTimer();
+          sessionManager.wake();
           sessionManager.onSetupComplete(currentModelConfig?.wireModel);
           startSleepTimer();
           startKeepalive();
           flushWakeAudioQueue(socket);
           return;
         }
-        if (speculativeActive && socket && (socket.readyState === WebSocket.CONNECTING || socket.readyState === WebSocket.OPEN)) {
+        if (
+          speculativeActive &&
+          speculativeEpoch === sessionEpoch &&
+          (speculativeConnecting ||
+            (socket && (socket.readyState === WebSocket.CONNECTING || socket.readyState === WebSocket.OPEN)))
+        ) {
+          // Promote in-flight speculative pre-connect instead of spawning a second parallel connectGeminiLive().
           speculativeActive = false;
+          speculativeConnecting = false;
           sessionManager.wake();
-          sessionManager.onConnecting(currentModelConfig?.wireModel);
+          sessionManager.onConnecting(currentModelConfig?.wireModel || modelChain[modelIndex] || "");
           return;
         }
         speculativeActive = false;
+        speculativeConnecting = false;
+        speculativeEpoch = 0;
         speculativeSetupReady = false;
         sessionManager.wake();
         connectGeminiLive({ isReconnect: true, overrideConfig: lastSessionConfig });
@@ -553,6 +706,7 @@ async function startMicCapture(epoch) {
 
     if (vadEvt.speechStarted) {
       resetTurnAudioGate();
+      resetTurnLoopGuard();
     }
     if (vadEvt.isSpeech || vadEvt.speechStarted) {
       sessionManager.touchActivity();
@@ -562,7 +716,28 @@ async function startMicCapture(epoch) {
         sendJson(socket, buildAudioChunkMessage(bytesToBase64(pre)));
       }
     }
-    sendJson(socket, buildAudioChunkMessage(bytesToBase64(pcmInt16)));
+    const sent = sendJson(socket, buildAudioChunkMessage(bytesToBase64(pcmInt16)));
+    if (!sent) {
+      // Do NOT replay speech frames across reconnect if a tool call already ran on this turn.
+      if (turnMutatingCount === 0) {
+        pendingWakeFrames.push(pcmInt16);
+        if (pendingWakeFrames.length > MAX_WAKE_QUEUE_FRAMES) {
+          pendingWakeFrames.shift();
+        }
+      }
+      const now = Date.now();
+      if (now - lastSocketRecoveryLogAt >= 2000) {
+        lastSocketRecoveryLogAt = now;
+        console.warn(
+          `[HandsFree Recovery ${ts()}] Socket unavailable in LISTENING (readyState=${socket?.readyState ?? "none"}); buffering and reconnecting...`
+        );
+      }
+      if (!sessionManager.manualStop && sessionManager.state === SessionState.LISTENING) {
+        setupComplete = false;
+        connectGeminiLive({ isReconnect: true, overrideConfig: lastSessionConfig });
+      }
+      return;
+    }
 
     if (vadEvt.speechEnded) {
       sendJson(socket, buildAudioStreamEndMessage());
@@ -624,6 +799,18 @@ function closeActiveSocket() {
   }
 }
 
+function sendExecuteToolWithTimeout(payload, timeoutMs = EXECUTE_TOOL_TIMEOUT_MS) {
+  let timer = null;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(`Tool '${payload?.name || "unknown"}' timed out after ${Math.round(timeoutMs / 1000)}s.`));
+    }, timeoutMs);
+  });
+  return Promise.race([chrome.runtime.sendMessage(payload), timeoutPromise]).finally(() => {
+    if (timer !== null) clearTimeout(timer);
+  });
+}
+
 async function handleToolCalls(ws, epoch, functionCalls) {
   pendingToolCalls += functionCalls.length;
   vadGate.setPendingToolCalls(pendingToolCalls);
@@ -642,15 +829,45 @@ async function handleToolCalls(ws, epoch, functionCalls) {
 
       const fcName = fc.name;
       const fcArgs = fc.args || {};
+
+      // Per-turn loop guard: prevent repeated identical mutating calls (e.g., unlimited "next" clicks / duplicate tabs).
+      const isReadOnly = READ_ONLY_LOOP_EXEMPT_TOOLS.has(fcName);
+      if (!isReadOnly && !fcArgs.confirmation_id) {
+        const sig = buildTurnActionSignature(fcName, fcArgs);
+        const prevCount = turnActionCounts.get(sig) || 0;
+        if (prevCount >= 1 || turnMutatingCount >= MAX_MUTATING_CALLS_PER_TURN) {
+          console.warn(
+            `[HandsFree LoopGuard ${ts()}] Blocked repeated tool call ${fcName} (same=${prevCount}, totalMutating=${turnMutatingCount}).`
+          );
+          responses.push({
+            id: fc.id,
+            name: fcName,
+            response: {
+              ok: false,
+              success: false,
+              stopRetrying: true,
+              alreadyCompleted: true,
+              message: "Action already completed in this turn. Stop calling tools and wait for the user.",
+            },
+          });
+          continue;
+        }
+        turnActionCounts.set(sig, prevCount + 1);
+        turnMutatingCount += 1;
+      }
+
       console.log(`[HandsFree ToolCall] ${fcName}`, fcArgs);
 
       let result;
       try {
-        result = await chrome.runtime.sendMessage({
-          type: "execute_tool",
-          name: fcName,
-          args: fcArgs,
-        });
+        result = await sendExecuteToolWithTimeout(
+          {
+            type: "execute_tool",
+            name: fcName,
+            args: fcArgs,
+          },
+          EXECUTE_TOOL_TIMEOUT_MS
+        );
       } catch (err) {
         result = {
           status: "error",
@@ -736,13 +953,18 @@ async function handleServerMessage(ws, epoch, rawData) {
   if (msg.setupComplete !== undefined) {
     if (speculativeActive) {
       // Hold setupComplete silently in SLEEPING until Voice Lock explicitly approves.
+      speculativeConnecting = false;
       speculativeSetupReady = true;
       console.log(`[HandsFree SetupComplete ${ts()}] Speculative socket ready (holding in SLEEPING pending Voice Lock)`);
       return;
     }
+    speculativeConnecting = false;
+    speculativeEpoch = 0;
     setupComplete = true;
     reconnectAttempts = 0;
+    resetTurnLoopGuard();
     clearReconnectTimer();
+    ensureCaptureContextRunning();
     sessionManager.onSetupComplete(currentModelConfig?.wireModel);
     startSleepTimer();
     startKeepalive();
@@ -783,10 +1005,24 @@ async function handleServerMessage(ws, epoch, rawData) {
     if (sc.outputTranscription?.text) {
       sessionManager.touchActivity();
       console.log(`[HandsFree Said] ${sc.outputTranscription.text}`);
+      if (!voiceResponseEnabled) {
+        const next = appendStreamingReplyText(turnReplyText, sc.outputTranscription.text);
+        if (next !== turnReplyText) {
+          turnReplyText = next;
+          sendReplyPill(turnReplyText, { isStreaming: true, turnComplete: false });
+        }
+      }
     }
     if (Array.isArray(sc.modelTurn?.parts)) {
       for (const part of sc.modelTurn.parts) {
         if (part.thought) continue;
+        if (!voiceResponseEnabled && typeof part.text === "string" && part.text.trim()) {
+          const textChunk = sanitizeReplyText(part.text);
+          if (textChunk && !sanitizeReplyText(turnReplyText).includes(textChunk)) {
+            turnReplyText = appendStreamingReplyText(turnReplyText, part.text);
+            sendReplyPill(turnReplyText, { isStreaming: true, turnComplete: false });
+          }
+        }
         const inline = part.inlineData;
         if (inline?.data && String(inline.mimeType || "").startsWith("audio/")) {
           sessionManager.touchActivity();
@@ -823,6 +1059,9 @@ async function handleServerMessage(ws, epoch, rawData) {
     }
     if (sc.turnComplete === true) {
       sessionManager.touchActivity();
+      if (!voiceResponseEnabled && sanitizeReplyText(turnReplyText)) {
+        sendReplyPill(turnReplyText, { isStreaming: false, turnComplete: true });
+      }
       if (responseMode === "quiet" && voiceResponseEnabled && !shouldSuppressTurnAudio && !turnHasToolCall) {
         const endEvt = turnAudioHold.onTurnComplete();
         if (endEvt.action === "drop_blip") {
@@ -854,11 +1093,33 @@ async function handleServerMessage(ws, epoch, rawData) {
 }
 
 async function connectGeminiLive({ isReconnect = false, overrideConfig = null, speculative = false } = {}) {
+  // Increment sessionEpoch SYNCHRONOUSLY before any await so interleaved calls never orphan sockets.
+  const epoch = sessionManager.nextEpoch();
+  sessionEpoch = epoch;
+  if (speculative) {
+    speculativeConnecting = true;
+    speculativeEpoch = epoch;
+    speculativeSetupReady = false;
+  } else {
+    isIntentionalSleepClose = false;
+    speculativeActive = false;
+    speculativeConnecting = false;
+    speculativeEpoch = 0;
+    speculativeSetupReady = false;
+  }
+
   const cfg = overrideConfig
     ? { ...(await getConfig()), ...overrideConfig }
     : await getConfig();
+  if (epoch !== sessionEpoch) return;
+
   const apiKey = String(cfg.geminiApiKey || "").trim();
   if (!apiKey) {
+    if (speculative && speculativeEpoch === epoch) {
+      speculativeActive = false;
+      speculativeConnecting = false;
+      speculativeEpoch = 0;
+    }
     sessionManager.transitionTo(
       SessionState.ERROR,
       "missing_api_key",
@@ -917,12 +1178,7 @@ async function connectGeminiLive({ isReconnect = false, overrideConfig = null, s
   setupComplete = false;
   usedResumptionHandle = false;
 
-  const epoch = sessionManager.nextEpoch();
-  sessionEpoch = epoch;
   if (!speculative) {
-    isIntentionalSleepClose = false;
-    speculativeActive = false;
-    speculativeSetupReady = false;
     sessionManager.onConnecting(currentModelConfig.wireModel);
   }
   startKeepalive();
@@ -930,6 +1186,12 @@ async function connectGeminiLive({ isReconnect = false, overrideConfig = null, s
   try {
     await startMicCapture(epoch);
   } catch (err) {
+    if (epoch !== sessionEpoch) return;
+    if (speculative && speculativeEpoch === epoch) {
+      speculativeActive = false;
+      speculativeConnecting = false;
+      speculativeEpoch = 0;
+    }
     sessionManager.transitionTo(
       SessionState.ERROR,
       "mic_error",
@@ -953,6 +1215,7 @@ async function connectGeminiLive({ isReconnect = false, overrideConfig = null, s
       activeSkillsHint,
       asyncReasoning: currentModelConfig.asyncReasoning,
       responseMode,
+      voiceResponseEnabled,
     });
     const setupMsg = buildSetupMessage({
       model: currentModelConfig.wireModel,
@@ -973,21 +1236,22 @@ async function connectGeminiLive({ isReconnect = false, overrideConfig = null, s
   };
 
   ws.onerror = () => {
+    if (epoch !== sessionEpoch || socket !== ws) return;
     if (isIntentionalSleepClose || speculativeActive || sessionManager.state === SessionState.SLEEPING) return;
     // Handled in onclose with fallback/classification logic.
   };
 
   ws.onclose = (event) => {
+    if (epoch !== sessionEpoch || socket !== ws) return;
     if (speculativeActive) {
-      if (epoch === sessionEpoch) {
-        speculativeActive = false;
-        speculativeSetupReady = false;
-        socket = null;
-      }
+      speculativeActive = false;
+      speculativeConnecting = false;
+      speculativeEpoch = 0;
+      speculativeSetupReady = false;
+      socket = null;
       return;
     }
     if (isIntentionalSleepClose || sessionManager.state === SessionState.SLEEPING) return;
-    if (epoch !== sessionEpoch) return;
     socket = null;
 
     // Stale resumption handle recovery: small delay before retrying a fresh session.
@@ -1091,6 +1355,8 @@ function stopSession({ sleep = false } = {}) {
   pendingWakeFrames = [];
   wakeSpeechEndedDuringConnect = false;
   speculativeActive = false;
+  speculativeConnecting = false;
+  speculativeEpoch = 0;
   speculativeSetupReady = false;
   awaitingConfirmationReply = false;
   resetWakeVerification();
@@ -1222,11 +1488,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         connectGeminiLive({ isReconnect: true, overrideConfig: lastSessionConfig });
       }
     }
-    if (
-      typeof patch.voiceLockEnabled === "boolean" ||
-      typeof patch.voiceLockStrictness === "string" ||
-      Object.prototype.hasOwnProperty.call(patch, "voiceProfile")
-    ) {
+    if (typeof patch.voiceLockEnabled === "boolean" || typeof patch.voiceLockStrictness === "string" || Object.prototype.hasOwnProperty.call(patch, "voiceProfile")) {
       applyVoiceLockConfig(patch);
       console.log(
         `[HandsFree VoiceLock ${ts()}] Config updated (lock=${voiceLockEnabled}, strictness=${voiceLockStrictness}, profile=${voiceProfile ? `${voiceProfile.voicedFrameCount || 0}f` : "none"})`

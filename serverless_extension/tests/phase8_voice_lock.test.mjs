@@ -12,10 +12,13 @@ import {
   SAMPLE_RATE,
   STRICTNESS_THRESHOLDS,
   enrollVoiceProfile,
+  evaluateRoundSample,
   getStrictnessThreshold,
+  mergeVoiceProfiles,
   verifyUtterance,
 } from "../voice/speaker_verifier.js";
 import {
+  DEFAULT_WAKE_TRAILING_SILENCE_FRAMES,
   DEFAULT_WAKE_VERIFY_HOLD_MS,
   DEFAULT_WAKE_VERIFY_MAX_WAIT_MS,
   FRAME_SAMPLES,
@@ -37,12 +40,14 @@ import {
   getDebuggerDetachGraceMs,
   isWorkspaceUrl,
 } from "../core/workspace_tools.js";
-import { QUIET_MODE_GUARD, buildSystemInstruction } from "../voice/live_protocol.js";
+import { QUIET_MODE_GUARD, VOICE_REPLIES_OFF_GUARD, buildSystemInstruction } from "../voice/live_protocol.js";
 import { PolicyEngine, classifyVoiceMode } from "../core/tools/policy.js";
 import {
+  findNativeMuteButton,
   findPrimaryVideo,
   preparePlayerFocusForFullscreen,
   runDeterministicFullscreen,
+  shouldSkipIdempotentMute,
 } from "../core/media_tools.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -576,9 +581,9 @@ test("LISTENING and SLEEPING parity: calibrated threshold, Float32 onset-only ve
   let t = 0;
   const vadListen = new VadGate({ threshold: 0.015, timeFn: () => t });
   vadListen.applyVoiceProfile(profile);
-  // Regression check: LISTENING threshold >= 0.003 (<= 0.006) while SLEEPING wakeThreshold >= 0.0032
-  assert.ok(vadListen.threshold >= 0.003 && vadListen.threshold <= 0.006, `Expected LISTENING threshold in [0.003, 0.006], got ${vadListen.threshold}`);
-  assert.ok(vadListen.wakeThreshold >= 0.0032, `Expected SLEEPING wakeThreshold >= 0.0032, got ${vadListen.wakeThreshold}`);
+  // Regression check: quiet-mic relative SNR calibration scales cleanly without forcing 0.0032/0.0040
+  assert.ok(vadListen.threshold >= 0.001 && vadListen.threshold <= 0.003, `Expected LISTENING threshold in [0.001, 0.003], got ${vadListen.threshold}`);
+  assert.ok(vadListen.wakeThreshold >= 0.0012 && vadListen.wakeThreshold <= 0.0032, `Expected SLEEPING wakeThreshold in [0.0012, 0.0032], got ${vadListen.wakeThreshold}`);
   assert.ok(vadListen.wakeThreshold >= vadListen.threshold);
 
   let listenSawFloat32 = false;
@@ -966,11 +971,11 @@ test("SLEEPING false-wake fix: post-sleep cooldown, fail-closed missing profile,
   }
   assert.equal(warnedOnce, 1, "Warning must be throttled to once per sleep cycle");
 
-  // 2. Low-level room hum (~0.0018 RMS on 0.0007 noise floor) must NOT trip wakeThreshold (0.0032 floor) or LISTENING threshold (0.0030 floor)
+  // 2. Low-level room hum on 0.0007 noise floor must NOT trip relative SNR wakeThreshold (~0.00245) or LISTENING threshold (~0.0021)
   const vadHum = new VadGate({ threshold: 0.015 });
   vadHum.applyVoiceProfile({ noiseFloorRms: 0.0007, recommendedRmsThreshold: 0.0015 });
-  assert.ok(vadHum.threshold >= 0.003, `Expected LISTENING threshold >= 0.003, got ${vadHum.threshold}`);
-  assert.ok(vadHum.wakeThreshold >= 0.0032, `Expected wakeThreshold >= 0.0032, got ${vadHum.wakeThreshold}`);
+  assert.ok(vadHum.threshold >= 0.002, `Expected LISTENING threshold >= 0.002, got ${vadHum.threshold}`);
+  assert.ok(vadHum.wakeThreshold >= 0.0024, `Expected wakeThreshold >= 0.0024, got ${vadHum.wakeThreshold}`);
   assert.equal(vadHum.wakeConsecutiveFrames, 3, "Expected 3 consecutive frames (~96 ms) for fast wake onset");
   const humFrames = floatToInt16Frames(scaleToRms(makeWhiteNoise(0.8, 1.0, 404), 0.0018));
   for (const f of humFrames) {
@@ -1093,10 +1098,10 @@ test("3-part wake latency fix: incremental early wake, speculative pre-connect g
   assert.ok(wokeAtFrame > 0 && wokeAtFrame <= 16, `Expected early wake <= 16 frames (~512 ms), got ${wokeAtFrame}`);
   assert.equal(checkCount, 2, "Expected incremental re-check 2 frames after first check");
 
-  // 2. Active LISTENING threshold >= 0.003 ignores 0.0015-0.002 room noise
+  // 2. Active LISTENING threshold ignores room hum below 3x noise floor
   const vadQuiet = new VadGate({ threshold: 0.015 });
   vadQuiet.applyVoiceProfile({ noiseFloorRms: 0.0007, recommendedRmsThreshold: 0.0015 });
-  assert.ok(vadQuiet.threshold >= 0.003);
+  assert.ok(vadQuiet.threshold >= 0.0021);
   const quietNoise = floatToInt16Frames(scaleToRms(makeWhiteNoise(0.5, 1.0, 91), 0.0019));
   for (const f of quietNoise) {
     assert.equal(vadQuiet.processFrame(f).isSpeech, false);
@@ -1130,4 +1135,318 @@ test("3-part wake latency fix: incremental early wake, speculative pre-connect g
   assert.ok(offscreenSrc.includes("speculativeSetupReady"));
   assert.ok(offscreenSrc.includes("Aborted speculative pre-connect (rejected)"));
   assert.ok(offscreenSrc.includes("prepareWakeFlushFrames"));
+});
+
+test("Audit A voice-drop fixes and Audit B short text reply & permission pill contract", async () => {
+  const offscreenSrc = await readFile(path.join(EXT_ROOT, "offscreen.js"), "utf8");
+  const bgSrc = await readFile(path.join(EXT_ROOT, "background.js"), "utf8");
+  const contentSrc = await readFile(path.join(EXT_ROOT, "content.js"), "utf8");
+  const overlaySrc = await readFile(path.join(EXT_ROOT, "task_overlay.js"), "utf8");
+
+  // 1. Speculative pre-connect increments epoch synchronously BEFORE await & checks socket !== ws on error/close
+  const connectIdx = offscreenSrc.indexOf("async function connectGeminiLive(");
+  const firstEpochIdx = offscreenSrc.indexOf("const epoch = sessionManager.nextEpoch();", connectIdx);
+  const firstAwaitCfgIdx = offscreenSrc.indexOf("await getConfig()", connectIdx);
+  assert.ok(firstEpochIdx > connectIdx && firstEpochIdx < firstAwaitCfgIdx, "sessionEpoch must increment before await getConfig()");
+  assert.ok(offscreenSrc.includes("speculativeConnecting"));
+  assert.ok(offscreenSrc.includes("speculativeEpoch"));
+  assert.ok(
+    offscreenSrc.includes("ws.onerror = () => {\n    if (epoch !== sessionEpoch || socket !== ws) return;"),
+    "ws.onerror must guard instance identity"
+  );
+  assert.ok(
+    offscreenSrc.includes("ws.onclose = (event) => {\n    if (epoch !== sessionEpoch || socket !== ws) return;"),
+    "ws.onclose must guard instance identity"
+  );
+
+  // 2. playbackGeneration guard prevents resumed enqueuePcmAudio from locking isModelSpeaking = true
+  assert.ok(offscreenSrc.includes("let playbackGeneration = 0;"));
+  assert.ok(offscreenSrc.includes("playbackGeneration += 1;"));
+  assert.ok(offscreenSrc.includes("if (gen !== playbackGeneration || !voiceResponseEnabled || !playbackCtx || playbackCtx.state !== \"running\")"));
+  assert.ok(offscreenSrc.includes("schedulePlaybackSafetyTimer("));
+
+  // 3. execute_tool timeout + LISTENING closed-socket recovery + captureCtx auto-resume
+  assert.ok(offscreenSrc.includes("EXECUTE_TOOL_TIMEOUT_MS = 20_000"));
+  assert.ok(offscreenSrc.includes("sendExecuteToolWithTimeout("));
+  assert.ok(offscreenSrc.includes("[HandsFree Recovery"));
+  assert.ok(offscreenSrc.includes("captureCtx.onstatechange"));
+  assert.ok(offscreenSrc.includes("ensureCaptureContextRunning();"));
+
+  // 4. prepareWakeFlushFrames default requires >= 10 trailing quiet frames (~320 ms)
+  assert.equal(DEFAULT_WAKE_TRAILING_SILENCE_FRAMES, 10);
+  const speechF = floatToInt16Frames(
+    makeSyntheticVoice({ f0Hz: 130, formants: [500, 1500, 2500], durationSec: 0.256, amplitude: 0.06 })
+  );
+  const shortQuietF = floatToInt16Frames(scaleToRms(makeWhiteNoise(0.192, 1.0, 99), 0.0005)); // 6 frames (< 10)
+  const longQuietF = floatToInt16Frames(scaleToRms(makeWhiteNoise(0.448, 1.0, 100), 0.0005)); // 14 frames (>= 10)
+  const pauseCheck = prepareWakeFlushFrames([...speechF, ...shortQuietF], 0.003);
+  assert.equal(pauseCheck.shouldSendStreamEnd, false, "6 quiet frames (~192 ms) must NOT close turn prematurely");
+  const doneCheck = prepareWakeFlushFrames([...speechF, ...longQuietF], 0.003);
+  assert.equal(doneCheck.shouldSendStreamEnd, true, ">= 10 quiet frames (~320 ms) should close turn cleanly");
+  assert.equal(doneCheck.trimmedCount, 4, "Should trim 14 quiet tail frames down to 10");
+
+  // 5. buildSystemInstruction includes VOICE_REPLIES_OFF_GUARD only when voiceResponseEnabled === false
+  const promptOn = buildSystemInstruction({ responseMode: "quiet", voiceResponseEnabled: true });
+  const promptOff = buildSystemInstruction({ responseMode: "quiet", voiceResponseEnabled: false });
+  assert.ok(!promptOn.includes(VOICE_REPLIES_OFF_GUARD));
+  assert.ok(promptOff.includes(VOICE_REPLIES_OFF_GUARD));
+  assert.ok(offscreenSrc.includes("SHOW_REPLY_PILL"));
+  assert.ok(offscreenSrc.includes("sanitizeReplyText("));
+
+  // 6. SKYDIVE_REPLY_PILL & RESOLVE_CONFIRMATION dismissal wiring across background -> content -> task_overlay
+  assert.ok(bgSrc.includes('message?.type === "SHOW_REPLY_PILL"'));
+  assert.ok(bgSrc.includes('type: "SKYDIVE_REPLY_PILL"'));
+  assert.ok(bgSrc.includes('mode: "confirm"'));
+  assert.ok(bgSrc.includes("sendReplyPillToActiveTab({ hide: true })"));
+  assert.ok(contentSrc.includes('message?.type === "SKYDIVE_REPLY_PILL"'));
+  assert.ok(contentSrc.includes("overlay.showReplyPill"));
+  assert.ok(contentSrc.includes("overlay.hideReplyPill"));
+  assert.ok(overlaySrc.includes("showReplyPill"));
+  assert.ok(overlaySrc.includes("hideReplyPill"));
+  assert.ok(overlaySrc.includes('type: "RESOLVE_CONFIRMATION"'));
+  assert.ok(overlaySrc.includes("Say \"yes\" / \"no\" or click"));
+});
+
+test("3-round Voice Lock enrollment, outlier trimming, and evaluateRoundSample", () => {
+  const n1 = scaleToRms(makeWhiteNoise(1.5, 1.0, 101), 0.0007);
+  const n3 = scaleToRms(makeWhiteNoise(1.5, 1.0, 102), 0.0009);
+  const normal = makeSyntheticVoice({ f0Hz: 130, formants: [500, 1500, 2500], durationSec: 1.4, amplitude: 0.07 });
+  const crisp = makeSyntheticVoice({ f0Hz: 133, formants: [520, 1480, 2520], durationSec: 1.2, amplitude: 0.08 });
+  const quiet = makeSyntheticVoice({ f0Hz: 127, formants: [490, 1510, 2490], durationSec: 1.4, amplitude: 0.03 });
+  const bump = makeSyntheticVoice({ f0Hz: 260, formants: [900, 2400, 3200], durationSec: 0.3, amplitude: 0.45 });
+
+  // Per-round quality check accepts clear speech and rejects silent audio
+  assert.equal(evaluateRoundSample([normal], n1, SAMPLE_RATE).ok, true);
+  assert.equal(evaluateRoundSample([new Float32Array(SAMPLE_RATE)], n1, SAMPLE_RATE).ok, false);
+
+  const enrolled = enrollVoiceProfile({
+    noiseSamples: [n1, n3],
+    speechSamples: [normal, crisp, quiet, bump],
+    sampleRate: SAMPLE_RATE,
+    rounds: 3,
+  });
+  assert.equal(enrolled.ok, true);
+  const vp = enrolled.voiceProfile;
+  // All 12 existing fields + rounds: 3 preserved
+  for (const key of [
+    "version",
+    "createdAt",
+    "sampleRate",
+    "voicedFrameCount",
+    "noiseFloorRms",
+    "recommendedRmsThreshold",
+    "mfccMean",
+    "mfccStd",
+    "f0Median",
+    "f0Min",
+    "f0Max",
+    "bandRatioMean",
+  ]) {
+    assert.ok(Object.prototype.hasOwnProperty.call(vp, key), `Missing voiceProfile field: ${key}`);
+  }
+  assert.equal(vp.rounds, 3);
+  assert.equal(vp.mfccMean.length, 12);
+  assert.equal(vp.mfccStd.length, 12);
+  // Single-round backward compatibility + incremental merge up to 3 rounds
+  const r1 = enrollVoiceProfile({ noisePcm: n1, speechSamples: [normal], sampleRate: SAMPLE_RATE, rounds: 1 });
+  const r2 = enrollVoiceProfile({ noisePcm: n1, speechSamples: [crisp], sampleRate: SAMPLE_RATE, rounds: 1 });
+  const r3 = enrollVoiceProfile({ noisePcm: n3, speechSamples: [quiet], sampleRate: SAMPLE_RATE, rounds: 1 });
+  assert.equal(r1.ok, true);
+  assert.equal(r1.voiceProfile.rounds, 1);
+  const merged2 = mergeVoiceProfiles(r1.voiceProfile, r2.voiceProfile);
+  assert.equal(merged2.rounds, 2);
+  assert.equal(merged2.voicedFrameCount, r1.voiceProfile.voicedFrameCount + r2.voiceProfile.voicedFrameCount);
+  const merged3 = mergeVoiceProfiles(merged2, r3.voiceProfile);
+  assert.equal(merged3.rounds, 3);
+  assert.equal(verifyUtterance(normal, merged3, { strictness: "balanced" }).accepted, true);
+  // Verification still accepts Voice A across pooled 3-round profile
+  assert.equal(verifyUtterance(normal, vp, { strictness: "balanced" }).accepted, true);
+});
+
+test("UI-synced media controls, center-weighted video picker, scroll-snap stepping, and viewport ranking", async () => {
+  // 1. Center-weighted findPrimaryVideo prefers centered reel over partially offscreen neighbor
+  const neighborTop = {
+    id: "top",
+    paused: false,
+    ended: false,
+    readyState: 4,
+    getBoundingClientRect: () => ({ left: 200, top: -380, right: 600, bottom: 260, width: 400, height: 640 }),
+  };
+  const centered = {
+    id: "center",
+    paused: false,
+    ended: false,
+    readyState: 4,
+    getBoundingClientRect: () => ({ left: 200, top: 40, right: 600, bottom: 680, width: 400, height: 640 }),
+  };
+  assert.equal(findPrimaryVideo([neighborTop, centered], { width: 1280, height: 720 }), centered);
+
+  // 2. Idempotent mute/unmute helper & SPA native button matcher (skips "Original audio" links)
+  assert.equal(shouldSkipIdempotentMute("mute", true), true);
+  assert.equal(shouldSkipIdempotentMute("mute", false), false);
+  assert.equal(shouldSkipIdempotentMute("unmute", false), true);
+  assert.equal(shouldSkipIdempotentMute("unmute", true), false);
+
+  const originalAudioLink = {
+    tagName: "A",
+    getAttribute: (k) => (k === "aria-label" ? "Original audio" : null),
+    getBoundingClientRect: () => ({ left: 0, top: 0, right: 100, bottom: 30, width: 100, height: 30 }),
+  };
+  const originalAudioBtn = {
+    tagName: "BUTTON",
+    getAttribute: (k) => (k === "aria-label" ? "Original audio by artist" : null),
+    getBoundingClientRect: () => ({ left: 0, top: 0, right: 100, bottom: 30, width: 100, height: 30 }),
+  };
+  const realMuteBtn = {
+    tagName: "BUTTON",
+    getAttribute: (k) => (k === "aria-label" ? "Toggle audio mute" : null),
+    getBoundingClientRect: () => ({ left: 0, top: 0, right: 32, bottom: 32, width: 32, height: 32 }),
+  };
+  assert.equal(findNativeMuteButton([originalAudioLink, originalAudioBtn, realMuteBtn]), realMuteBtn);
+
+  // 3. background.js wires volume_up, volume_down, YouTube API priority, native button click, and snap fallback
+  const bgSrc = await readFile(path.join(EXT_ROOT, "background.js"), "utf8");
+  assert.ok(bgSrc.includes('mediaAction === "volume_up"'));
+  assert.ok(bgSrc.includes('mediaAction === "volume_down"'));
+  assert.ok(bgSrc.includes("ytPlayer.mute()"));
+  assert.ok(bgSrc.includes("ytPlayer.unMute()"));
+  assert.ok(bgSrc.includes("findActiveCardMuteBtn("));
+  assert.ok(bgSrc.includes('new Event("volumechange"'));
+  assert.ok(bgSrc.includes("cdp_key_"));
+
+  // 4. action_executor.js prioritizes vertical scroll-snap & steps by ~0.92 * clientHeight
+  const execSrc = await readFile(path.join(EXT_ROOT, "action_executor.js"), "utf8");
+  assert.ok(execSrc.includes("scrollSnapType"));
+  assert.ok(execSrc.includes("* 0.92"));
+  assert.ok(execSrc.includes('rawDir === "next"'));
+  assert.ok(execSrc.includes('rawDir === "previous"'));
+
+  // 5. dom_walker.js ranks in-viewport ahead of offscreen rect.top < 0 and drops offscreen duplicate feed buttons
+  const vm = await import("node:vm");
+  const walkerSrc = await readFile(path.join(EXT_ROOT, "dom_walker.js"), "utf8");
+  const ctx = {
+    window: { innerWidth: 1280, innerHeight: 720, location: { href: "https://example.com/" } },
+    document: { documentElement: null, body: null, querySelectorAll: () => [], activeElement: null },
+    getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1" }),
+    globalThis: {},
+    URL,
+    Date,
+    Math,
+    Set,
+    Map,
+    Array,
+    Object,
+    String,
+    Number,
+    Boolean,
+    RegExp,
+  };
+  ctx.globalThis = ctx;
+  vm.runInNewContext(walkerSrc, ctx);
+  const rank = ctx.globalThis.SkyDiveDomWalker.rankAndDedupeFeedCandidates;
+  const offscreenLike = {
+    id: "old",
+    tag: "button",
+    role: "button",
+    name: "Like",
+    inViewport: false,
+    activeCardDist: 900,
+    rect: { top: -500, left: 400, bottom: -460, right: 440, width: 40, height: 40 },
+  };
+  const activeLike = {
+    id: "cur",
+    tag: "button",
+    role: "button",
+    name: "Like",
+    inViewport: true,
+    activeCardDist: 20,
+    rect: { top: 340, left: 400, bottom: 380, right: 440, width: 40, height: 40 },
+  };
+  const activeComment = {
+    id: "cmt",
+    tag: "button",
+    role: "button",
+    name: "Comment",
+    inViewport: true,
+    activeCardDist: 80,
+    rect: { top: 420, left: 400, bottom: 460, right: 440, width: 40, height: 40 },
+  };
+  const ranked = rank([offscreenLike, activeComment, activeLike], 1280, 720);
+  assert.equal(ranked.some((x) => x.id === "old"), false, "Offscreen duplicate Like must be dropped");
+  assert.equal(ranked[0].id, "cur", "In-viewport active Like must rank first");
+});
+
+test("Quiet-mic wake sensitivity (0.0003 noise), loop breaker, instant scroll, and speculativeEpoch guard", async () => {
+  // 1. Quiet mic (noiseFloorRms = 0.0003) scales threshold & wakeThreshold cleanly (never forced up to 0.0032-0.0040)
+  const quietNoise = scaleToRms(makeWhiteNoise(1.5, 1.0, 303), 0.0003);
+  const quietEnroll = enrollVoiceProfile({
+    noisePcm: quietNoise,
+    speechSamples: [
+      scaleToRms(makeSyntheticVoice({ f0Hz: 130, formants: [500, 1500, 2500], durationSec: 1.2 }), 0.0025),
+      scaleToRms(makeSyntheticVoice({ f0Hz: 132, formants: [520, 1480, 2520], durationSec: 1.2 }), 0.0025),
+    ],
+  });
+  assert.equal(quietEnroll.ok, true);
+  const vpQuiet = { ...quietEnroll.voiceProfile, noiseFloorRms: 0.0003, recommendedRmsThreshold: 0.0018 };
+
+  const vadQuietMic = new VadGate({ threshold: 0.015 });
+  vadQuietMic.applyVoiceProfile(vpQuiet, { voiceLockActive: true });
+  assert.ok(vadQuietMic.threshold >= 0.001 && vadQuietMic.threshold <= 0.0016, `Got threshold=${vadQuietMic.threshold}`);
+  assert.ok(vadQuietMic.wakeThreshold >= 0.0012 && vadQuietMic.wakeThreshold <= 0.0018, `Got wakeThreshold=${vadQuietMic.wakeThreshold}`);
+
+  // Voice Lock OFF keeps firmer >= 0.0030 open-VAD floor
+  const vadOpen = new VadGate({ threshold: 0.015 });
+  vadOpen.applyVoiceProfile(vpQuiet, { voiceLockActive: false });
+  assert.ok(vadOpen.wakeThreshold >= 0.003, `Expected open-VAD wakeThreshold >= 0.003, got ${vadOpen.wakeThreshold}`);
+
+  // Room hum (0.0003-0.0006 RMS) does NOT trip quiet-mic wakeThreshold
+  const roomHum = floatToInt16Frames(scaleToRms(makeWhiteNoise(0.6, 1.0, 304), 0.0006));
+  for (const f of roomHum) {
+    assert.equal(vadQuietMic.processWakeFrame(f).wakeTriggered, false);
+  }
+
+  // Soft natural speech (~0.0020 RMS) wakes cleanly on 0.0003 noise floor while Voice B is rejected
+  const lockQuiet = new PreLlmVoiceLockGate({ enabled: true, strictness: "balanced", voiceProfile: vpQuiet });
+  const gateQuiet = new WakeStandbyGate({ vadGate: vadQuietMic, voiceLockGate: lockQuiet });
+  const softVoiceB = floatToInt16Frames(
+    scaleToRms(makeSyntheticVoice({ f0Hz: 245, formants: [750, 2100, 3100], durationSec: 1.0 }), 0.002)
+  );
+  let bWoke = false;
+  for (const f of softVoiceB) {
+    if (gateQuiet.process(f).action === "wake") bWoke = true;
+  }
+  assert.equal(bWoke, false, "Soft Voice B must still be rejected on quiet mic");
+
+  gateQuiet.reset();
+  vadQuietMic.resetAll();
+  const softVoiceA = floatToInt16Frames(
+    scaleToRms(makeSyntheticVoice({ f0Hz: 130, formants: [500, 1500, 2500], durationSec: 1.0 }), 0.002)
+  );
+  let aWoke = false;
+  for (const f of softVoiceA) {
+    if (gateQuiet.process(f).action === "wake") {
+      aWoke = true;
+      break;
+    }
+  }
+  assert.equal(aWoke, true, "Soft Voice A (~0.0020 RMS) must wake cleanly on 0.0003 noise floor");
+
+  // 2. Per-turn loop guard, speculativeEpoch check, instant scroll, and zero 180ms wait
+  const offscreenSrc = await readFile(path.join(EXT_ROOT, "offscreen.js"), "utf8");
+  assert.ok(offscreenSrc.includes("MAX_MUTATING_CALLS_PER_TURN = 4"));
+  assert.ok(offscreenSrc.includes("turnActionCounts"));
+  assert.ok(offscreenSrc.includes("alreadyCompleted: true"));
+  assert.ok(offscreenSrc.includes("speculativeEpoch === sessionEpoch"));
+  assert.ok(offscreenSrc.includes("resetTurnLoopGuard();"));
+
+  const execSrc = await readFile(path.join(EXT_ROOT, "action_executor.js"), "utf8");
+  assert.ok(!execSrc.includes('behavior = useSnapStep ? "smooth"'), "Smooth scroll bug must be gone");
+  assert.ok(execSrc.includes("const hasOverflow = isHorizontal"));
+
+  const bgSrc = await readFile(path.join(EXT_ROOT, "background.js"), "utf8");
+  assert.ok(!bgSrc.includes("setTimeout(r, 180)"), "Unconditional 180ms scroll delay must be removed");
+  assert.ok(bgSrc.includes("if (v.muted !== wantMuted) await new Promise((r) => setTimeout(r, 20))"), "Mute click must use conditional 20ms check");
+
+  const promptOff = buildSystemInstruction({ responseMode: "quiet", voiceResponseEnabled: false });
+  assert.ok(promptOff.includes("STOP calling tools immediately and wait for the user"));
 });

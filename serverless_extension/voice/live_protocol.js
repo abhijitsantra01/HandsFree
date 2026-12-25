@@ -69,15 +69,25 @@ export const QUIET_MODE_GUARD =
   "After calling internal lookup tools (get_page_summary, find_elements, inspect_ax_tree, capture_viewport, " +
   "read_code_lines) just to perform an action, say NOTHING.";
 
+export const VOICE_REPLIES_OFF_GUARD =
+  "VOICE REPLIES ARE OFF: The user reads your reply inside a compact on-screen text pill (no audio plays). " +
+  "Keep any non-silent reply brief and crisp (1-2 short sentences max) for direct questions, status answers, " +
+  "or permission requests, and still say NOTHING on routine tool actions when Quiet Mode is enabled. " +
+  "Once a requested single-shot action (next, scroll, open tab, search, mute, click) succeeds, STOP calling tools immediately and wait for the user.";
+
 export function buildSystemInstruction({
   graphSummary = "",
   activeSkillsHint = "",
   asyncReasoning = false,
   responseMode = "quiet",
+  voiceResponseEnabled = true,
 } = {}) {
   const parts = [SYSTEM_INSTRUCTION];
   if (responseMode === "quiet") {
     parts.push(QUIET_MODE_GUARD);
+  }
+  if (!voiceResponseEnabled) {
+    parts.push(VOICE_REPLIES_OFF_GUARD);
   }
   if (asyncReasoning) {
     parts.push(NON_BLOCKING_GUARD);

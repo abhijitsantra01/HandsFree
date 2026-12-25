@@ -330,6 +330,161 @@
     .sd-rc-btn.primary:hover {
       background: #8f72ff;
     }
+
+    /* Short Text Reply & Permission Pill (matches HandsFree matte charcoal / warm cream light themes) */
+    .sd-reply-pill {
+      position: fixed;
+      bottom: 20px;
+      right: 20px;
+      max-width: min(340px, calc(100vw - 40px));
+      min-width: 220px;
+      padding: 12px 14px;
+      border-radius: 10px;
+      background: #1f1f22;
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      color: #f2f2f3;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.36);
+      font-family: "Helvetica Neue", Arial, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      font-size: 13px;
+      line-height: 1.45;
+      pointer-events: auto;
+      opacity: 0;
+      transform: translateY(8px);
+      transition: opacity 150ms cubic-bezier(0.2, 0, 0, 1), transform 150ms cubic-bezier(0.2, 0, 0, 1);
+      z-index: 2;
+    }
+
+    .sd-reply-pill.sd-rp-visible {
+      opacity: 1;
+      transform: translateY(0);
+    }
+
+    .sd-reply-pill[data-theme="light"] {
+      background: #faf8f5;
+      border-color: rgba(39, 34, 28, 0.14);
+      color: #211e1a;
+      box-shadow: 0 12px 32px rgba(33, 30, 26, 0.14);
+    }
+
+    .sd-rp-top {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .sd-rp-text {
+      margin: 0;
+      font-size: 13px;
+      line-height: 1.42;
+      word-break: break-word;
+      color: inherit;
+    }
+
+    .sd-rp-close {
+      background: transparent;
+      border: none;
+      color: #8a8a93;
+      font-size: 15px;
+      line-height: 1;
+      padding: 1px 4px;
+      border-radius: 5px;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+
+    .sd-rp-close:hover {
+      background: rgba(255, 255, 255, 0.08);
+      color: #f2f2f3;
+    }
+
+    .sd-reply-pill[data-theme="light"] .sd-rp-close {
+      color: #7b746a;
+    }
+
+    .sd-reply-pill[data-theme="light"] .sd-rp-close:hover {
+      background: rgba(39, 34, 28, 0.08);
+      color: #211e1a;
+    }
+
+    .sd-rp-meta {
+      margin-top: 6px;
+      font-size: 11px;
+      color: #8a8a93;
+      font-family: "Cascadia Mono", ui-monospace, Consolas, monospace;
+      letter-spacing: 0.02em;
+    }
+
+    .sd-reply-pill[data-theme="light"] .sd-rp-meta {
+      color: #7b746a;
+    }
+
+    .sd-rp-actions {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 8px;
+      margin-top: 10px;
+    }
+
+    .sd-rp-btn {
+      height: 30px;
+      padding: 0 12px;
+      border-radius: 7px;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      background: #28282c;
+      color: #f2f2f3;
+      font-size: 12px;
+      font-weight: 550;
+      cursor: pointer;
+    }
+
+    .sd-rp-btn:hover {
+      background: #323237;
+    }
+
+    .sd-rp-btn.primary {
+      background: #f2f2f3;
+      border-color: #f2f2f3;
+      color: #1f1f22;
+    }
+
+    .sd-rp-btn.primary:hover {
+      background: #e2e2e5;
+    }
+
+    .sd-reply-pill[data-theme="light"] .sd-rp-btn {
+      background: #fffdf8;
+      border-color: rgba(39, 34, 28, 0.16);
+      color: #211e1a;
+    }
+
+    .sd-reply-pill[data-theme="light"] .sd-rp-btn:hover {
+      background: #efe9dd;
+    }
+
+    .sd-reply-pill[data-theme="light"] .sd-rp-btn.primary {
+      background: #211e1a;
+      border-color: #211e1a;
+      color: #f8f4ec;
+    }
+
+    .sd-reply-pill[data-theme="light"] .sd-rp-btn.primary:hover {
+      background: #35302a;
+    }
+
+    .sd-rp-header {
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: #fcd34d;
+      margin-bottom: 4px;
+    }
+
+    .sd-reply-pill[data-theme="light"] .sd-rp-header {
+      color: #b45309;
+    }
   `;
 
   const staleHost = document.getElementById(HOST_ID);
@@ -741,12 +896,177 @@
     resultCardEl = card;
   }
 
+  let replyPillEl = null;
+  let replyPillTimer = null;
+  let replyPillPinned = false;
+  let replyPillHovered = false;
+  let replyPillTheme = "dark";
+
+  function clearReplyPillTimer() {
+    if (replyPillTimer !== null) {
+      clearTimeout(replyPillTimer);
+      replyPillTimer = null;
+    }
+  }
+
+  function scheduleReplyPillAutoHide(ms = 6500) {
+    clearReplyPillTimer();
+    if (replyPillPinned || replyPillHovered) return;
+    replyPillTimer = setTimeout(() => {
+      replyPillTimer = null;
+      if (!replyPillPinned && !replyPillHovered) {
+        hideReplyPill();
+      }
+    }, ms);
+  }
+
+  function hideReplyPill() {
+    clearReplyPillTimer();
+    replyPillPinned = false;
+    replyPillHovered = false;
+    if (replyPillEl) {
+      replyPillEl.classList.remove("sd-rp-visible");
+      const toRemove = replyPillEl;
+      replyPillEl = null;
+      setTimeout(() => {
+        try {
+          toRemove.remove();
+        } catch {}
+      }, 160);
+    }
+  }
+
+  function showReplyPill(payload = {}) {
+    if (!ensureHost() || !root) return;
+    const incomingMode = payload.mode === "confirm" ? "confirm" : "reply";
+    const text = String(payload.text || "").trim();
+    if (!text) return;
+    // Never let a streaming reply unpin or strip Allow/Cancel buttons from an active confirmation pill.
+    const preserveConfirm = replyPillPinned && incomingMode === "reply" && Boolean(replyPillEl);
+    const mode = preserveConfirm ? "confirm" : incomingMode;
+    const confirmationId = preserveConfirm
+      ? replyPillEl?.dataset?.confirmationId || ""
+      : payload.confirmationId || "";
+    replyPillTheme = payload.theme === "light" ? "light" : "dark";
+    replyPillPinned = mode === "confirm";
+    clearReplyPillTimer();
+
+    if (!replyPillEl) {
+      replyPillEl = document.createElement("div");
+      replyPillEl.className = "sd-reply-pill";
+      replyPillEl.setAttribute("role", mode === "confirm" ? "alertdialog" : "status");
+      replyPillEl.setAttribute("aria-live", "polite");
+      replyPillEl.addEventListener("mouseenter", () => {
+        replyPillHovered = true;
+        clearReplyPillTimer();
+      });
+      replyPillEl.addEventListener("mouseleave", () => {
+        replyPillHovered = false;
+        if (!replyPillPinned) {
+          scheduleReplyPillAutoHide(2500);
+        }
+      });
+      root.appendChild(replyPillEl);
+      requestAnimationFrame(() => {
+        replyPillEl?.classList.add("sd-rp-visible");
+      });
+    } else {
+      replyPillEl.setAttribute("role", mode === "confirm" ? "alertdialog" : "status");
+      replyPillEl.classList.add("sd-rp-visible");
+    }
+    replyPillEl.dataset.theme = replyPillTheme;
+    replyPillEl.dataset.mode = mode;
+    if (mode === "confirm" && confirmationId) {
+      replyPillEl.dataset.confirmationId = confirmationId;
+    } else {
+      delete replyPillEl.dataset.confirmationId;
+    }
+
+    const children = [];
+    if (mode === "confirm") {
+      const hdr = document.createElement("div");
+      hdr.className = "sd-rp-header";
+      hdr.textContent = "Permission Required";
+      children.push(hdr);
+    }
+
+    const top = document.createElement("div");
+    top.className = "sd-rp-top";
+
+    const msgEl = document.createElement("p");
+    msgEl.className = "sd-rp-text";
+    msgEl.textContent = text;
+    top.appendChild(msgEl);
+
+    if (mode !== "confirm") {
+      const closeBtn = document.createElement("button");
+      closeBtn.className = "sd-rp-close";
+      closeBtn.type = "button";
+      closeBtn.setAttribute("aria-label", "Dismiss");
+      closeBtn.textContent = "×";
+      closeBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        hideReplyPill();
+      });
+      top.appendChild(closeBtn);
+    }
+    children.push(top);
+
+    if (mode === "confirm") {
+      const cid = confirmationId;
+      const meta = document.createElement("div");
+      meta.className = "sd-rp-meta";
+      meta.textContent = 'Say "yes" / "no" or click';
+      children.push(meta);
+
+      const actions = document.createElement("div");
+      actions.className = "sd-rp-actions";
+
+      const cancelBtn = document.createElement("button");
+      cancelBtn.className = "sd-rp-btn";
+      cancelBtn.type = "button";
+      cancelBtn.textContent = "Cancel";
+      cancelBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        hideReplyPill();
+        if (cid) {
+          chrome.runtime
+            .sendMessage({ type: "RESOLVE_CONFIRMATION", confirmation_id: cid, approved: false })
+            .catch(() => {});
+        }
+      });
+
+      const allowBtn = document.createElement("button");
+      allowBtn.className = "sd-rp-btn primary";
+      allowBtn.type = "button";
+      allowBtn.textContent = "Allow";
+      allowBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        hideReplyPill();
+        if (cid) {
+          chrome.runtime
+            .sendMessage({ type: "RESOLVE_CONFIRMATION", confirmation_id: cid, approved: true })
+            .catch(() => {});
+        }
+      });
+
+      actions.append(cancelBtn, allowBtn);
+      children.push(actions);
+    } else if (payload.turnComplete) {
+      scheduleReplyPillAutoHide(6500);
+    }
+
+    replyPillEl.replaceChildren(...children);
+  }
+
   globalThis.SkyDiveOverlay = Object.freeze({
     show,
     hide,
     setSuspended,
     showResultCard,
     hideResultCard,
+    showReplyPill,
+    hideReplyPill,
     insertTextIntoActiveElement,
   });
 

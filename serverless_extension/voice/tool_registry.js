@@ -153,7 +153,8 @@ export function buildFunctionDeclarations(behavior = "BLOCKING") {
     },
     {
       name: "close_tab",
-      description: "Close one or more Chrome tabs.",
+      description:
+        "Close one or more Chrome tabs in a single call (use tab_ids when closing multiple tabs so one confirmation covers all of them).",
       behavior: resolvedBehavior,
       parameters: {
         type: "OBJECT",
@@ -161,6 +162,11 @@ export function buildFunctionDeclarations(behavior = "BLOCKING") {
           tab_id: {
             type: "INTEGER",
             description: "Single tab_id to close.",
+          },
+          tab_ids: {
+            type: "ARRAY",
+            items: { type: "INTEGER" },
+            description: "Array of tab_id integers to close together in one confirmation prompt.",
           },
         },
       },
@@ -358,7 +364,7 @@ export function buildFunctionDeclarations(behavior = "BLOCKING") {
           action: {
             type: "STRING",
             description:
-              "Media action: fullscreen, exit_fullscreen, minimize, restore, theater, play, pause, mute, unmute, set_quality, set_speed, seek, set_volume, or captions.",
+              "Media action: fullscreen, exit_fullscreen, minimize, restore, theater, play, pause, toggle, mute, unmute, volume_up, volume_down, set_quality, set_speed, seek, set_volume, or captions.",
           },
           value: {
             type: "STRING",
@@ -383,7 +389,7 @@ export function buildFunctionDeclarations(behavior = "BLOCKING") {
         properties: {
           direction: {
             type: "STRING",
-            description: "Scroll direction: up, down, left, right, top, or bottom.",
+            description: "Scroll direction: up, down, next, previous, left, right, top, or bottom.",
           },
           amount: {
             type: "INTEGER",
