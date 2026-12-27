@@ -28,9 +28,12 @@ export class BrowserTools {
     return this.graphManager.getActiveTab();
   }
 
-  async switch_tab({ tab_id = null, query = null } = {}) {
+  async switch_tab({ tab_id = null, position = null, query = null } = {}) {
     let resolvedTabId = tab_id;
-    if ((resolvedTabId === null || resolvedTabId === undefined) && query) {
+    const hasPosition = position !== null && position !== undefined && Number.isFinite(Number(position));
+    const resolvedPos = hasPosition ? Math.round(Number(position)) : null;
+
+    if ((resolvedTabId === null || resolvedTabId === undefined) && resolvedPos === null && query) {
       const needle = String(query).trim().toLowerCase();
       const match = this.graphManager
         .getAllTabs()
@@ -39,33 +42,38 @@ export class BrowserTools {
             String(t.title || "").toLowerCase().includes(needle) ||
             String(t.domain || "").toLowerCase().includes(needle)
         );
-      if (!match) {
-        return {
-          success: false,
-          error_code: "ERR_TAB_NOT_FOUND",
-          error_message: `No open tab matched query '${query}'.`,
-        };
+      if (match) {
+        resolvedTabId = match.tab_id;
       }
-      resolvedTabId = match.tab_id;
     }
 
-    if (resolvedTabId === null || resolvedTabId === undefined || !this._hasTab(resolvedTabId)) {
+    if (resolvedTabId === null && resolvedPos === null && !query) {
       return {
         success: false,
         error_code: "ERR_TAB_NOT_FOUND",
-        error_message: `Tab ${resolvedTabId} does not exist in EnvironmentGraph.`,
+        error_message: "No tab_id, position, or query provided for switch_tab.",
       };
     }
 
-    const decision = this.policy.authorize("switch_tab", { targetKey: `tab:${resolvedTabId}` });
+    const targetKey =
+      resolvedTabId !== null && resolvedTabId !== undefined
+        ? `tab:${resolvedTabId}`
+        : resolvedPos !== null
+          ? `pos:${resolvedPos}`
+          : `query:${query}`;
+    const decision = this.policy.authorize("switch_tab", { targetKey });
     if (!decision.allowed) {
       return this.policy.toToolDict(decision);
     }
 
-    return await this.bridge.dispatchCommand("switch_tab", { tab_id: resolvedTabId });
+    const params = {};
+    if (resolvedTabId !== null && resolvedTabId !== undefined) params.tab_id = resolvedTabId;
+    if (resolvedPos !== null) params.position = resolvedPos;
+    if (query) params.query = query;
+    return await this.bridge.dispatchCommand("switch_tab", params);
   }
 
-  async create_new_tab({ url = null, active = true } = {}) {
+  async create_new_tab({ url = null, active = true, force_new = false } = {}) {
     const decision = this.policy.authorize("create_new_tab", {
       url,
       targetKey: `new_tab:${url || ""}`,
@@ -74,7 +82,7 @@ export class BrowserTools {
       return this.policy.toToolDict(decision);
     }
 
-    const params = { active: Boolean(active) };
+    const params = { active: Boolean(active), force_new: Boolean(force_new) };
     if (url !== null && url !== undefined) {
       params.url = url;
     }

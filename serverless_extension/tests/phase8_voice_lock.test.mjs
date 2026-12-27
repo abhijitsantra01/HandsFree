@@ -6,6 +6,7 @@ import test from "node:test";
 
 import {
   DEFAULT_CONFIG,
+  normalizeMicSensitivity,
   normalizeVoiceLockStrictness,
 } from "../core/config.js";
 import {
@@ -22,9 +23,12 @@ import {
   DEFAULT_WAKE_VERIFY_HOLD_MS,
   DEFAULT_WAKE_VERIFY_MAX_WAIT_MS,
   FRAME_SAMPLES,
+  OPEN_VAD_WAKE_FLOORS,
   PreLlmVoiceLockGate,
   VadGate,
   WakeStandbyGate,
+  applySensitivityGainToInt16,
+  getSensitivityGain,
   prepareWakeFlushFrames,
 } from "../voice/vad_gate.js";
 import {
@@ -40,9 +44,31 @@ import {
   getDebuggerDetachGraceMs,
   isWorkspaceUrl,
 } from "../core/workspace_tools.js";
-import { QUIET_MODE_GUARD, VOICE_REPLIES_OFF_GUARD, buildSystemInstruction } from "../voice/live_protocol.js";
+import {
+  OPEN_TABS_DIRECTIVE,
+  QUIET_MODE_GUARD,
+  SEARCH_INTENT_GUARD_DIRECTIVE,
+  VOICE_REPLIES_OFF_GUARD,
+  buildSetupMessage,
+  buildSystemInstruction,
+  evaluateSearchIntent,
+  isSearchToolCall,
+} from "../voice/live_protocol.js";
+import {
+  TAB_LEDGER_KEY,
+  buildLedgerFromState,
+  findMatchingOpenTabInLedger,
+  formatCompactTabSnapshot,
+  normalizeUrlForMatch,
+} from "../tab_observer.js";
+import { BrowserTools } from "../core/tools/browser_tools.js";
 import { PolicyEngine, classifyVoiceMode } from "../core/tools/policy.js";
 import {
+  DUCK_MIN_VOLUME,
+  DUCK_TARGET_VOLUME,
+  MediaDuckTracker,
+  USER_OVERRIDE_MEDIA_ACTIONS,
+  computeDuckedVolume,
   findNativeMuteButton,
   findPrimaryVideo,
   preparePlayerFocusForFullscreen,
@@ -912,7 +938,8 @@ test("extension invariants: 35 tools, debugger permission, autoGainControl off, 
   assert.ok(offscreenSrc.includes("voice_lock_no_profile"));
   assert.ok(offscreenSrc.includes("lockActive: Boolean(wakeOut.lockActive)"));
   assert.ok(offscreenSrc.includes("pendingWakeFrames"));
-  assert.ok(offscreenSrc.includes("MAX_WAKE_QUEUE_FRAMES = 250"));
+  assert.ok(offscreenSrc.includes("MAX_WAKE_QUEUE_FRAMES = 180"));
+  assert.ok(offscreenSrc.includes("SLEEPING_PREROLL_FRAMES = 14"));
   assert.ok(offscreenSrc.includes("awaitingConfirmationReply"));
   // Session-level Voice Lock: LISTENING bypasses PreLlmVoiceLockGate for zero-delay streaming
   assert.ok(!offscreenSrc.includes("voiceLockGate.process("));
@@ -1183,7 +1210,7 @@ test("Audit A voice-drop fixes and Audit B short text reply & permission pill co
   assert.equal(pauseCheck.shouldSendStreamEnd, false, "6 quiet frames (~192 ms) must NOT close turn prematurely");
   const doneCheck = prepareWakeFlushFrames([...speechF, ...longQuietF], 0.003);
   assert.equal(doneCheck.shouldSendStreamEnd, true, ">= 10 quiet frames (~320 ms) should close turn cleanly");
-  assert.equal(doneCheck.trimmedCount, 4, "Should trim 14 quiet tail frames down to 10");
+  assert.equal(doneCheck.trimmedCount, 6, "Should trim 14 quiet tail frames down to 8 (~256 ms)");
 
   // 5. buildSystemInstruction includes VOICE_REPLIES_OFF_GUARD only when voiceResponseEnabled === false
   const promptOn = buildSystemInstruction({ responseMode: "quiet", voiceResponseEnabled: true });
@@ -1449,4 +1476,545 @@ test("Quiet-mic wake sensitivity (0.0003 noise), loop breaker, instant scroll, a
 
   const promptOff = buildSystemInstruction({ responseMode: "quiet", voiceResponseEnabled: false });
   assert.ok(promptOff.includes("STOP calling tools immediately and wait for the user"));
+});
+
+test("Seamless continuous wake-to-command pre-roll & enlarged multi-line confirmation pill", async () => {
+  const offscreenSrc = await readFile(path.join(EXT_ROOT, "offscreen.js"), "utf8");
+  const overlaySrc = await readFile(path.join(EXT_ROOT, "task_overlay.js"), "utf8");
+  const bgSrc = await readFile(path.join(EXT_ROOT, "background.js"), "utf8");
+
+  // 1. Pre-onset rolling pre-roll buffer (14 frames) + zero-gap capture during verifying + 180-frame cap
+  assert.ok(offscreenSrc.includes("SLEEPING_PREROLL_FRAMES = 14"));
+  assert.ok(offscreenSrc.includes("MAX_WAKE_QUEUE_FRAMES = 180"));
+  assert.ok(offscreenSrc.includes('if (wakeOut.action === "idle")'));
+  assert.ok(offscreenSrc.includes('if (wakeOut.action === "hold")'));
+  assert.ok(offscreenSrc.includes("const seen = new Set(sleepingPreRoll);"));
+  // Cleared in both enterSleepMode() and stopSession()
+  const preRollClearMatches = offscreenSrc.match(/sleepingPreRoll = \[\];/g) || [];
+  assert.ok(preRollClearMatches.length >= 4, `Expected >= 4 sleepingPreRoll clears, got ${preRollClearMatches.length}`);
+
+  // 2. prepareWakeFlushFrames: mid-sentence handoff (no audioStreamEnd) vs completed short command (trim to 8 + audioStreamEnd)
+  const speechF = floatToInt16Frames(
+    makeSyntheticVoice({ f0Hz: 130, formants: [500, 1500, 2500], durationSec: 0.32, amplitude: 0.06 })
+  );
+  const quietF = floatToInt16Frames(scaleToRms(makeWhiteNoise(0.448, 1.0, 202), 0.0005)); // 14 quiet frames
+
+  const midSentence = prepareWakeFlushFrames([...quietF.slice(0, 10), ...speechF], 0.0015);
+  assert.equal(midSentence.shouldSendStreamEnd, false, "Must NOT send audioStreamEnd while user is still speaking");
+
+  const completedCmd = prepareWakeFlushFrames([...speechF, ...quietF], 0.0015);
+  assert.equal(completedCmd.shouldSendStreamEnd, true, "Must send audioStreamEnd after >= 10 quiet frames");
+  assert.equal(completedCmd.trimmedCount, 6, "Must trim 14 quiet tail frames down to 8 (~256 ms)");
+
+  // 3. Enlarged multi-line Reply & Confirmation Pill CSS + pinned Allow/Cancel buttons
+  assert.ok(overlaySrc.includes("font-size: 15.5px;"));
+  assert.ok(overlaySrc.includes("max-width: min(440px, calc(100vw - 32px));"));
+  assert.ok(overlaySrc.includes("white-space: normal;"));
+  assert.ok(overlaySrc.includes("overflow-wrap: anywhere;"));
+  assert.ok(overlaySrc.includes("padding: 7px 14px;"));
+  assert.ok(overlaySrc.includes("font-size: 14px;"));
+  assert.ok(overlaySrc.includes("const preserveConfirm = replyPillPinned && incomingMode === \"reply\" && Boolean(replyPillEl);"));
+  assert.ok(overlaySrc.includes("const cid = confirmationId;"));
+  assert.ok(bgSrc.includes("const pendingEntries = Array.from(toolRegistry._pendingConfirmations.entries());"));
+});
+
+test("Mic Sensitivity presets (standard/high/max), adaptive noise floor, soft-clipped boost, and UI wiring", async () => {
+  // 1. Config defaults & normalization
+  assert.equal(DEFAULT_CONFIG.micSensitivity, "standard");
+  assert.equal(normalizeMicSensitivity("standard"), "standard");
+  assert.equal(normalizeMicSensitivity("HIGH"), "high");
+  assert.equal(normalizeMicSensitivity("Max"), "max");
+  assert.equal(normalizeMicSensitivity("invalid"), "standard");
+  assert.equal(normalizeMicSensitivity(undefined), "standard");
+
+  // 2. Threshold scaling across standard / high / max for noiseFloorRms = 0.0003
+  const quietNoise = scaleToRms(makeWhiteNoise(1.5, 1.0, 401), 0.0003);
+  const enrolled = enrollVoiceProfile({
+    noisePcm: quietNoise,
+    speechSamples: [
+      scaleToRms(makeSyntheticVoice({ f0Hz: 130, formants: [500, 1500, 2500], durationSec: 1.2 }), 0.0025),
+      scaleToRms(makeSyntheticVoice({ f0Hz: 132, formants: [520, 1480, 2520], durationSec: 1.2 }), 0.0025),
+    ],
+  });
+  assert.equal(enrolled.ok, true);
+  const vp = { ...enrolled.voiceProfile, noiseFloorRms: 0.0003, recommendedRmsThreshold: 0.0018 };
+
+  const approx = (actual, expected, msg) =>
+    assert.ok(Math.abs(actual - expected) < 1e-6, `${msg}: expected ${expected}, got ${actual}`);
+
+  const vad = new VadGate({ threshold: 0.015 });
+  vad.applyVoiceProfile(vp, { voiceLockActive: true, micSensitivity: "standard" });
+  approx(vad.threshold, 0.00135, "standard LISTENING threshold");
+  approx(vad.wakeThreshold, 0.00153, "standard SLEEPING locked wakeThreshold");
+
+  vad.setSensitivity("high");
+  approx(vad.threshold, 0.00099, "high LISTENING threshold");
+  approx(vad.wakeThreshold, 0.001116, "high SLEEPING locked wakeThreshold");
+
+  vad.setSensitivity("max");
+  approx(vad.threshold, 0.00072, "max LISTENING threshold");
+  approx(vad.wakeThreshold, 0.00081, "max SLEEPING locked wakeThreshold");
+
+  // Voice Lock OFF keeps safer open-VAD floors per preset
+  assert.equal(OPEN_VAD_WAKE_FLOORS.standard, 0.003);
+  assert.equal(OPEN_VAD_WAKE_FLOORS.high, 0.002);
+  assert.equal(OPEN_VAD_WAKE_FLOORS.max, 0.0014);
+  for (const preset of ["standard", "high", "max"]) {
+    const vadOpen = new VadGate({ threshold: 0.015 });
+    vadOpen.applyVoiceProfile(vp, { voiceLockActive: false, micSensitivity: preset });
+    approx(vadOpen.wakeThreshold, OPEN_VAD_WAKE_FLOORS[preset], `${preset} open-VAD wakeThreshold`);
+  }
+
+  // 3. Soft Voice A (~0.0010 RMS) wakes cleanly on max (and 2-frame onset), while Voice B & steady noise reject
+  const lockGate = new PreLlmVoiceLockGate({ enabled: true, strictness: "balanced", voiceProfile: vp });
+  const maxVad = new VadGate({ threshold: 0.015 });
+  maxVad.applyVoiceProfile(vp, { voiceLockActive: true, micSensitivity: "max" });
+  const maxWake = new WakeStandbyGate({ vadGate: maxVad, voiceLockGate: lockGate });
+
+  // Two-frame soft onset (~64 ms) triggers on max with allowSoftOnset
+  const twoFrameVoice = floatToInt16Frames(
+    scaleToRms(makeSyntheticVoice({ f0Hz: 130, formants: [500, 1500, 2500], durationSec: 0.096 }), 0.001)
+  );
+  const o1 = maxVad.processWakeFrame(twoFrameVoice[0], null, { allowSoftOnset: true });
+  const o2 = maxVad.processWakeFrame(twoFrameVoice[1], null, { allowSoftOnset: true });
+  assert.equal(o1.wakeTriggered, false);
+  assert.equal(o2.wakeTriggered, true, "max sensitivity must allow 2-frame soft onset with Voice Lock");
+
+  // Steady quiet noise does NOT wake
+  maxWake.reset();
+  maxVad.resetAll();
+  const quietRoom = floatToInt16Frames(scaleToRms(makeWhiteNoise(0.6, 1.0, 402), 0.0004));
+  let noiseWoke = false;
+  for (const f of quietRoom) {
+    if (maxWake.process(f).action === "wake") noiseWoke = true;
+  }
+  assert.equal(noiseWoke, false, "Quiet room noise must not wake on max sensitivity");
+
+  // Voice B at 0.0010 RMS is still rejected by Voice Lock
+  maxWake.reset();
+  maxVad.resetAll();
+  const softVoiceB = floatToInt16Frames(
+    scaleToRms(makeSyntheticVoice({ f0Hz: 245, formants: [750, 2100, 3100], durationSec: 1.0 }), 0.001)
+  );
+  let bWoke = false;
+  for (const f of softVoiceB) {
+    if (maxWake.process(f).action === "wake") bWoke = true;
+  }
+  assert.equal(bWoke, false, "Voice B must still be rejected on max sensitivity");
+
+  // Voice A at 0.0010 RMS wakes cleanly on max sensitivity (and passes verifyUtterance with max scaling)
+  maxWake.reset();
+  maxVad.resetAll();
+  const softVoiceAFloat = scaleToRms(makeSyntheticVoice({ f0Hz: 130, formants: [500, 1500, 2500], durationSec: 1.0 }), 0.001);
+  assert.equal(verifyUtterance(softVoiceAFloat, vp, { strictness: "balanced", micSensitivity: "max" }).accepted, true);
+  let aWoke = false;
+  for (const f of floatToInt16Frames(softVoiceAFloat)) {
+    if (maxWake.process(f).action === "wake") {
+      aWoke = true;
+      break;
+    }
+  }
+  assert.equal(aWoke, true, "Soft Voice A (~0.0010 RMS) must wake cleanly on max sensitivity");
+
+  // 4. Adaptive ambient noise-floor tracker rises smoothly on steady fan noise & falls in quiet, clamped properly
+  const adaptVad = new VadGate({ threshold: 0.015 });
+  adaptVad.applyVoiceProfile({ ...vp, noiseFloorRms: 0.0005, recommendedRmsThreshold: 0.003 }, { voiceLockActive: true, micSensitivity: "standard" });
+  const initialFloor = adaptVad.liveNoiseFloor;
+  for (let i = 0; i < 40; i += 1) {
+    adaptVad.updateLiveNoiseFloor(0.0012);
+  }
+  assert.ok(adaptVad.liveNoiseFloor > initialFloor, "liveNoiseFloor must rise under higher ambient noise");
+  assert.ok(adaptVad.liveNoiseFloor <= 0.004, "liveNoiseFloor must respect upper clamp");
+  const risenFloor = adaptVad.liveNoiseFloor;
+  for (let i = 0; i < 80; i += 1) {
+    adaptVad.updateLiveNoiseFloor(0.00005);
+  }
+  assert.ok(adaptVad.liveNoiseFloor < risenFloor, "liveNoiseFloor must fall back down in quiet room");
+  assert.ok(adaptVad.liveNoiseFloor >= 0.00025 - 1e-9, "liveNoiseFloor must clamp at 0.5 * baseFloor (0.00025)");
+
+  // Upper clamp check when feeding high values inside range
+  adaptVad.applyVoiceProfile({ ...vp, noiseFloorRms: 0.001, recommendedRmsThreshold: 0.01 }, { voiceLockActive: true, micSensitivity: "standard" });
+  adaptVad.wakeThreshold = 0.02;
+  for (let i = 0; i < 200; i += 1) {
+    adaptVad.liveNoiseFloor = 0.004;
+    adaptVad.updateLiveNoiseFloor(0.009);
+    if (adaptVad.wakeThreshold < 0.02) adaptVad.wakeThreshold = 0.02;
+  }
+  assert.ok(adaptVad.liveNoiseFloor <= 0.004 + 1e-9, "liveNoiseFloor must not exceed max(baseFloor * 4, 0.004)");
+
+  // 5. Soft-clipped digital voice boost
+  assert.equal(getSensitivityGain("standard"), 1.0);
+  assert.equal(getSensitivityGain("high"), 1.8);
+  assert.equal(getSensitivityGain("max"), 2.6);
+
+  const sample = new Int16Array([0, 500, -500, 16000, -32768, 32767]);
+  assert.equal(applySensitivityGainToInt16(sample, 1.0), sample, "1.0x must return original reference unchanged");
+  const boostedHigh = applySensitivityGainToInt16(sample, 1.8);
+  const boostedMax = applySensitivityGainToInt16(sample, 2.6);
+  assert.notEqual(boostedHigh, sample);
+  assert.equal(boostedHigh[0], 0);
+  assert.ok(boostedHigh[1] > sample[1] && boostedHigh[1] < 1000, `Expected soft boost around 1.8x, got ${boostedHigh[1]}`);
+  assert.ok(boostedMax[1] > boostedHigh[1], "Max 2.6x boost must exceed high 1.8x boost on quiet sample");
+  assert.equal(boostedMax[1], -boostedMax[2], "Boost must be symmetric");
+  assert.ok(boostedMax[4] >= -32767 && boostedMax[4] <= 32767, "Negative peak must clamp cleanly");
+  assert.ok(boostedMax[5] >= -32767 && boostedMax[5] <= 32767, "Positive peak must clamp cleanly");
+
+  // 6. Live propagation & UI wiring
+  const bgSrc = await readFile(path.join(EXT_ROOT, "background.js"), "utf8");
+  const offscreenSrc = await readFile(path.join(EXT_ROOT, "offscreen.js"), "utf8");
+  const setupHtml = await readFile(path.join(EXT_ROOT, "setup.html"), "utf8");
+  const setupJs = await readFile(path.join(EXT_ROOT, "setup.js"), "utf8");
+
+  assert.ok(bgSrc.includes('typeof raw.micSensitivity === "string"'));
+  assert.ok(bgSrc.includes("forwardConfig.micSensitivity = cfg.micSensitivity;"));
+  assert.ok(offscreenSrc.includes("encodeOutgoingPcm("));
+  assert.ok(offscreenSrc.includes("vadGate.setSensitivity(micSensitivity);"));
+  assert.ok(offscreenSrc.includes("micSensitivity=${micSensitivity}, gain=${gain.toFixed(1)}x"));
+  assert.ok(offscreenSrc.includes("liveNoiseFloor=${liveFloor}"));
+  // Raw unboosted PCM feeds VadGate and WakeStandbyGate
+  assert.ok(offscreenSrc.includes("const vadEvt = vadGate.processFrame(pcmInt16);"));
+  assert.ok(offscreenSrc.includes("wakeStandbyGate.process(pcmInt16"));
+
+  assert.ok(setupHtml.includes('id="mic-sensitivity"'));
+  assert.ok(setupHtml.includes("Standard (Earbuds / Close Mic)"));
+  assert.ok(setupHtml.includes("High (Built-in Laptop Mic)"));
+  assert.ok(setupHtml.includes("Max (Low / Soft Voices)"));
+  assert.ok(setupHtml.includes("Use High or Max for built-in laptop mics and quiet speech (works best with Voice Lock ON)."));
+  assert.ok(setupJs.includes("persistVoiceSettings({ micSensitivity })"));
+  assert.ok(setupJs.includes("verifyUtterance(sample, currentVoiceProfile, { strictness, micSensitivity })"));
+  assert.ok(setupJs.includes("changes.micSensitivity"));
+});
+
+test("Double-talk resilient Voice Lock, playback-baseline wake, auto-duck guards, and autoDuckMedia config", async () => {
+  // 1. autoDuckMedia default config & pure ducking helpers
+  assert.equal(DEFAULT_CONFIG.autoDuckMedia, true);
+  assert.equal(computeDuckedVolume(0.8), DUCK_TARGET_VOLUME);
+  assert.equal(computeDuckedVolume(0.18), null, "Must NOT lower further when already at 18%");
+  assert.equal(computeDuckedVolume(0.1), null, "Must NOT lower further when below 18%");
+  assert.ok(DUCK_TARGET_VOLUME >= DUCK_MIN_VOLUME);
+  assert.ok(DUCK_MIN_VOLUME === 0.15);
+
+  // MediaDuckTracker restore guard & pre-duck volume lookup
+  const tracker = new MediaDuckTracker();
+  assert.equal(tracker.recordDuck(10, { savedVolumePct: 85, savedMuted: false, method: "youtube_player_api" }), true);
+  assert.equal(tracker.recordDuck(10, { savedVolumePct: 18, savedMuted: false }), false, "Do not overwrite original pre-duck volume");
+  assert.equal(tracker.recordDuck(20, { savedVolumePct: 70, savedMuted: false, method: "html5" }), true);
+  assert.equal(tracker.getPreDuckVolumePct(10), 85, "volume_up/down must read pre-duck 85% while ducked");
+  assert.equal(tracker.getRestorableEntries().length, 2);
+
+  // User overrides tab 10 via control_media -> restore skips tab 10 but still restores tab 20
+  for (const act of ["mute", "unmute", "set_volume", "volume_up", "volume_down"]) {
+    assert.ok(USER_OVERRIDE_MEDIA_ACTIONS.has(act), `Expected ${act} in USER_OVERRIDE_MEDIA_ACTIONS`);
+  }
+  tracker.markUserOverride(10);
+  assert.equal(tracker.getPreDuckVolumePct(10), null, "Overridden tab no longer returns pre-duck volume");
+  const restorable = tracker.getRestorableEntries();
+  assert.equal(restorable.length, 1);
+  assert.equal(restorable[0].tabId, 20);
+  assert.equal(restorable[0].savedVolumePct, 70);
+  tracker.clearAll();
+  assert.equal(tracker.size, 0);
+
+  // 2. verifyUtterance(..., { playbackActive: true }): Voice A inside interfering frames passes via best sub-window; Voice B rejected
+  const noise = scaleToRms(makeWhiteNoise(1.5, 1.0, 501), 0.0005);
+  const voiceAEnroll1 = makeSyntheticVoice({ f0Hz: 130, formants: [500, 1500, 2500], durationSec: 1.2, amplitude: 0.06 });
+  const voiceAEnroll2 = makeSyntheticVoice({ f0Hz: 132, formants: [520, 1480, 2520], durationSec: 1.2, amplitude: 0.06 });
+  const enrolled = enrollVoiceProfile({ noisePcm: noise, speechSamples: [voiceAEnroll1, voiceAEnroll2] });
+  assert.equal(enrolled.ok, true);
+  const vp = enrolled.voiceProfile;
+
+  const videoLeak = scaleToRms(
+    makeSyntheticVoice({ f0Hz: 250, formants: [800, 2200, 3100], durationSec: 0.35 }),
+    0.015
+  );
+  const userSpoke = scaleToRms(
+    makeSyntheticVoice({ f0Hz: 130, formants: [500, 1500, 2500], durationSec: 0.45 }),
+    0.06
+  );
+  const mixed = new Float32Array(videoLeak.length + userSpoke.length + videoLeak.length);
+  mixed.set(videoLeak, 0);
+  mixed.set(userSpoke, videoLeak.length);
+  mixed.set(videoLeak, videoLeak.length + userSpoke.length);
+
+  const pbRes = verifyUtterance(mixed, vp, { strictness: "balanced", requirePitch: true, playbackActive: true });
+  assert.equal(pbRes.accepted, true, `Expected Voice A embedded in video leak to pass with playbackActive=true, got ${JSON.stringify(pbRes)}`);
+  assert.equal(pbRes.threshold, 70, "Balanced (76) with -6 playback margin must equal 70 (>= 64)");
+
+  // Strictness floor never drops below 64%
+  const relaxedPb = verifyUtterance(mixed, vp, { strictness: "relaxed", requirePitch: true, playbackActive: true });
+  assert.equal(relaxedPb.threshold, 64, "Relaxed (65) with -6 playback margin must clamp at 64");
+
+  // Voice B (conflicting pitch & MFCC) is still strictly rejected even during playback
+  const voiceB = scaleToRms(makeSyntheticVoice({ f0Hz: 245, formants: [750, 2100, 3100], durationSec: 0.9 }), 0.06);
+  const bRes = verifyUtterance(voiceB, vp, { strictness: "balanced", requirePitch: true, playbackActive: true });
+  assert.equal(bRes.accepted, false, `Voice B must be rejected during playbackActive=true, got ${JSON.stringify(bRes)}`);
+
+  // 3. WakeStandbyGate with browserAudioPlaying=true ignores steady playback floor and wakes on Voice A jump
+  const vad = new VadGate({ threshold: 0.015 });
+  vad.applyVoiceProfile({ ...vp, noiseFloorRms: 0.0005, recommendedRmsThreshold: 0.003 }, { voiceLockActive: true, micSensitivity: "standard" });
+  vad.setBrowserAudioPlaying(true);
+  vad.liveNoiseFloor = 0.004;
+  assert.equal(vad.isPlaybackActive(), true);
+
+  const lock = new PreLlmVoiceLockGate({ enabled: true, strictness: "balanced", voiceProfile: vp });
+  const wakeGate = new WakeStandbyGate({ vadGate: vad, voiceLockGate: lock });
+
+  // Steady playback floor (~0.005 RMS < liveNoiseFloor * 1.65 = 0.0066) must NOT trigger onset
+  const steadyPlayback = floatToInt16Frames(
+    scaleToRms(makeSyntheticVoice({ f0Hz: 240, formants: [800, 2200, 3200], durationSec: 0.5 }), 0.005)
+  );
+  for (const f of steadyPlayback) {
+    assert.equal(wakeGate.process(f).action, "idle", "Steady playback below 1.65x floor must stay idle");
+  }
+
+  // User speaking over playback (~0.05 RMS) jumps well above baseline and wakes cleanly
+  const userOverVideo = floatToInt16Frames(
+    scaleToRms(makeSyntheticVoice({ f0Hz: 130, formants: [500, 1500, 2500], durationSec: 0.8 }), 0.05)
+  );
+  let woke = false;
+  for (const f of userOverVideo) {
+    if (wakeGate.process(f).action === "wake") {
+      woke = true;
+      break;
+    }
+  }
+  assert.equal(woke, true, "Voice A speaking over playback baseline must wake cleanly");
+
+  // 4. Config/message/UI wiring checks
+  const bgSrc = await readFile(path.join(EXT_ROOT, "background.js"), "utf8");
+  const offscreenSrc = await readFile(path.join(EXT_ROOT, "offscreen.js"), "utf8");
+  const setupHtml = await readFile(path.join(EXT_ROOT, "setup.html"), "utf8");
+  const setupJs = await readFile(path.join(EXT_ROOT, "setup.js"), "utf8");
+
+  assert.ok(bgSrc.includes("changeInfo?.audible !== undefined"));
+  assert.ok(bgSrc.includes('type: "OFFSCREEN_MEDIA_STATE"'));
+  assert.ok(bgSrc.includes("duckAudibleTabs()"));
+  assert.ok(bgSrc.includes("restoreDuckedTabs()"));
+  assert.ok(bgSrc.includes("mediaDuckTracker.markUserOverride(tabId)"));
+  assert.ok(bgSrc.includes("mediaDuckTracker.getPreDuckVolumePct(tabId)"));
+  assert.ok(offscreenSrc.includes("[HandsFree MicSettings]"));
+  assert.ok(offscreenSrc.includes('message.type === "OFFSCREEN_MEDIA_STATE"'));
+  assert.ok(offscreenSrc.includes("vadGate.setBrowserAudioPlaying("));
+  assert.ok(setupHtml.includes('id="auto-duck-media"'));
+  assert.ok(setupHtml.includes("Auto-Duck Media While Listening"));
+  assert.ok(setupJs.includes("persistVoiceSettings({ autoDuckMedia:"));
+  assert.ok(setupJs.includes("changes.autoDuckMedia"));
+});
+
+test("Live tab ledger, compact OPEN_TABS snapshot, smart existing-tab reuse, and noise switch guard", async () => {
+  // 1. Ledger construction, re-indexing after move/remove, and TAB_LEDGER_KEY
+  assert.equal(TAB_LEDGER_KEY, "hf_tab_ledger_v1");
+  const baseState = {
+    active_window_id: 1,
+    active_tab_id: 104,
+    windows: {
+      1: {
+        window_id: 1,
+        focused: true,
+        tabs: {
+          101: { tab_id: 101, window_id: 1, index: 0, title: "New Tab", url: "chrome://newtab/", active: false, pinned: false, last_updated_ms: 1000, last_active_at: 1000 },
+          104: { tab_id: 104, window_id: 1, index: 1, title: "Reality of Maatrubhumi - Very Long Title Here Beyond Limit", url: "https://www.youtube.com/watch?v=abc123", active: true, pinned: false, last_updated_ms: 3000, last_active_at: 3000 },
+          109: { tab_id: 109, window_id: 1, index: 2, title: "Inbox", url: "https://mail.google.com/mail/u/0/#inbox", active: false, pinned: false, last_updated_ms: 2000, last_active_at: 2000 },
+          112: { tab_id: 112, window_id: 1, index: 3, title: "Lofi Search", url: "https://www.youtube.com/results?search_query=lofi+beats", active: false, pinned: false, last_updated_ms: 1500, last_active_at: 1500 },
+        },
+      },
+    },
+  };
+  const ledger = buildLedgerFromState(baseState);
+  assert.equal(ledger.tabs[101].position, 1);
+  assert.equal(ledger.tabs[104].position, 2);
+  assert.equal(ledger.tabs[109].position, 3);
+  assert.equal(ledger.tabs[112].position, 4);
+
+  // Move tab 109 to index 0 -> positions re-index cleanly
+  const movedState = structuredClone(baseState);
+  movedState.windows[1].tabs[109].index = 0;
+  movedState.windows[1].tabs[101].index = 1;
+  movedState.windows[1].tabs[104].index = 2;
+  movedState.windows[1].tabs[112].index = 3;
+  const movedLedger = buildLedgerFromState(movedState, ledger);
+  assert.equal(movedLedger.tabs[109].position, 1);
+  assert.equal(movedLedger.tabs[101].position, 2);
+  assert.equal(movedLedger.tabs[104].position, 3);
+
+  // Remove tab 101 -> immediately evicted and remaining re-indexed #1..#3
+  const removedState = structuredClone(baseState);
+  delete removedState.windows[1].tabs[101];
+  const removedLedger = buildLedgerFromState(removedState, ledger);
+  assert.equal(removedLedger.tabs[101], undefined);
+  assert.equal(removedLedger.tabs[104].position, 1);
+  assert.equal(removedLedger.tabs[109].position, 2);
+  assert.equal(removedLedger.tabs[112].position, 3);
+
+  // 2. Compact snapshot formatting (active *, 1-based positions, title truncation, maxTabs cap)
+  const snap = formatCompactTabSnapshot(ledger, { maxTabs: 3 });
+  assert.ok(snap.startsWith("OPEN_TABS (active=*, 1-based position):"));
+  assert.ok(snap.includes("#1 [id=101] New Tab (chrome://newtab)"));
+  assert.ok(snap.includes("#2* [id=104]"));
+  assert.ok(snap.includes("… (youtube.com)"));
+  assert.ok(snap.includes("#3 [id=109] Inbox (mail.google.com)"));
+  assert.ok(!snap.includes("id=112"), "maxTabs=3 must cap active-window tabs at 3");
+
+  // 3. Smart reuse matching rules
+  assert.equal(normalizeUrlForMatch("https://www.youtube.com").isBareRoot, true);
+  assert.equal(normalizeUrlForMatch("https://www.youtube.com/results?search_query=lofi").isBareRoot, false);
+
+  // Bare site root switches to existing YouTube tab (highest lastActiveAt wins: 104 > 112)
+  const ytBareMatch = findMatchingOpenTabInLedger(ledger, { url: "https://www.youtube.com" });
+  assert.equal(ytBareMatch?.id, 104);
+
+  // Different search URL does NOT hijack playing YouTube video
+  const diffSearchMatch = findMatchingOpenTabInLedger(ledger, { url: "https://www.youtube.com/results?search_query=jazz" });
+  assert.equal(diffSearchMatch, null);
+
+  // Exact matching search URL deduplicates cleanly
+  const sameSearchMatch = findMatchingOpenTabInLedger(ledger, { url: "https://youtube.com/results?search_query=lofi+beats" });
+  assert.equal(sameSearchMatch?.id, 112);
+
+  // 1-based position lookup
+  assert.equal(findMatchingOpenTabInLedger(ledger, { position: 3 })?.id, 109);
+  assert.equal(findMatchingOpenTabInLedger(ledger, { position: 99 }), null);
+
+  // 4. buildSystemInstruction includes OPEN_TABS_DIRECTIVE only when snapshot is non-empty
+  const promptNoTabs = buildSystemInstruction({ openTabsSnapshot: "" });
+  const promptWithTabs = buildSystemInstruction({ openTabsSnapshot: snap });
+  assert.ok(!promptNoTabs.includes(OPEN_TABS_DIRECTIVE));
+  assert.ok(promptWithTabs.includes(OPEN_TABS_DIRECTIVE));
+  assert.ok(promptWithTabs.includes("#2* [id=104]"));
+
+  // 5. Tool schemas keep 35 total tools, add position on switch_tab & force_new on create_new_tab
+  const decls = buildFunctionDeclarations();
+  assert.equal(decls.length, 35);
+  const switchDecl = decls.find((d) => d.name === "switch_tab");
+  const createDecl = decls.find((d) => d.name === "create_new_tab");
+  assert.ok(switchDecl?.parameters?.properties?.position);
+  assert.ok(createDecl?.parameters?.properties?.force_new);
+
+  // 6. BrowserTools forwards position on switch_tab & force_new on create_new_tab
+  const dispatched = [];
+  const mockTools = new BrowserTools({
+    graphManager: {
+      graph: { active_window_id: 1, active_tab_id: 104, windows: { 1: { tabs: {} } } },
+      getAllTabs: () => [],
+      upsertTab: () => {},
+      setActiveTab: () => {},
+    },
+    policy: { authorize: () => ({ allowed: true }), toToolDict: (d) => d },
+    bridge: {
+      dispatchCommand: async (cmd, params) => {
+        dispatched.push({ cmd, params });
+        return { success: true, data: { tab_id: 200, window_id: 1 } };
+      },
+    },
+  });
+  await mockTools.switch_tab({ position: 2 });
+  await mockTools.create_new_tab({ url: "https://www.youtube.com", force_new: true });
+  assert.equal(dispatched[0].cmd, "switch_tab");
+  assert.equal(dispatched[0].params.position, 2);
+  assert.equal(dispatched[1].cmd, "create_new_tab");
+  assert.equal(dispatched[1].params.force_new, true);
+
+  // 7. Wiring checks for background.js (smart reuse, tab_closed, GET_TAB_SNAPSHOT, open_tabs) & offscreen.js (noise guard)
+  const bgSrc = await readFile(path.join(EXT_ROOT, "background.js"), "utf8");
+  const offscreenSrc = await readFile(path.join(EXT_ROOT, "offscreen.js"), "utf8");
+  assert.ok(bgSrc.includes('message?.type === "GET_TAB_SNAPSHOT"'));
+  assert.ok(bgSrc.includes("switchedExisting: true"));
+  assert.ok(bgSrc.includes('error: "tab_closed"'));
+  assert.ok(bgSrc.includes("TAB_SNAPSHOT_TOOL_NAMES"));
+  assert.ok(offscreenSrc.includes("fetchTabSnapshotWithTimeout(150)"));
+  assert.ok(offscreenSrc.includes("NOISE_GUARDED_TAB_TOOLS"));
+  assert.ok(offscreenSrc.includes("hasVerifiedUserSpeechInTurn"));
+  assert.ok(offscreenSrc.includes('reason: "no_user_speech_in_turn"'));
+});
+
+test("2-Layer Genuine Search Intent Guard blocks noise/fragments and preserves real questions & non-search tools", async () => {
+  const googleSearchArgs = { url: "https://www.google.com/search?q=poste" };
+  const ytSearchArgs = { url: "https://www.youtube.com/results?search_query=lofi+beats" };
+
+  // 1. Search entry-point detection
+  assert.equal(isSearchToolCall("web_search", {}), true);
+  assert.equal(isSearchToolCall("google_search", {}), true);
+  assert.equal(isSearchToolCall("search_web", {}), true);
+  assert.equal(isSearchToolCall("create_new_tab", googleSearchArgs), true);
+  assert.equal(isSearchToolCall("navigate_to_url", { url: "https://www.bing.com/search?q=test" }), true);
+  assert.equal(isSearchToolCall("create_new_tab", { url: "https://duckduckgo.com/?q=test" }), true);
+  assert.equal(isSearchToolCall("create_new_tab", { url: "https://search.yahoo.com/search?p=test" }), true);
+  assert.equal(isSearchToolCall("create_new_tab", ytSearchArgs), true);
+  assert.equal(isSearchToolCall("create_new_tab", { url: "https://www.perplexity.ai/search?q=test" }), true);
+  assert.equal(isSearchToolCall("create_new_tab", { url: "https://www.youtube.com" }), false);
+  assert.equal(isSearchToolCall("control_media", { action: "pause" }), false);
+  assert.equal(isSearchToolCall("switch_tab", { position: 2 }), false);
+
+  // 2. Allowed genuine requests
+  const allowedPhrases = [
+    "What is WebRTC",
+    "How to make cold coffee",
+    "Can you tell me the weather in Bengaluru",
+    "Search for Godot 4 docs",
+    "Look up React hooks",
+    "Who is the CEO of Google",
+    "Explain quantum computing",
+    "Price of MacBook Air in India?",
+  ];
+  for (const phrase of allowedPhrases) {
+    const r = evaluateSearchIntent(phrase, "create_new_tab", googleSearchArgs);
+    assert.equal(r.allowed, true, `Expected allowed for "${phrase}", got ${JSON.stringify(r)}`);
+  }
+
+  // YouTube search allows "play ..." / "find ... on youtube"
+  assert.equal(evaluateSearchIntent("Play lofi beats", "create_new_tab", ytSearchArgs).allowed, true);
+  assert.equal(evaluateSearchIntent("Find jazz music on youtube", "create_new_tab", ytSearchArgs).allowed, true);
+
+  // 3. Blocked noise & fragments
+  const blockedPhrases = [
+    "",
+    "Poste.",
+    "Notes",
+    "Hmm.",
+    "Okay yeah",
+    "   ",
+    "ক খ গ",
+    "something",
+    "uh wait",
+  ];
+  for (const phrase of blockedPhrases) {
+    const r = evaluateSearchIntent(phrase, "create_new_tab", googleSearchArgs);
+    assert.equal(r.allowed, false, `Expected blocked for "${phrase}", got ${JSON.stringify(r)}`);
+  }
+
+  // 4. Search URL interception on create_new_tab & navigate_to_url
+  assert.equal(evaluateSearchIntent("Poste.", "create_new_tab", googleSearchArgs).allowed, false);
+  assert.equal(evaluateSearchIntent("Poste.", "navigate_to_url", googleSearchArgs).allowed, false);
+  assert.equal(evaluateSearchIntent("What is a poste", "create_new_tab", googleSearchArgs).allowed, true);
+  assert.equal(evaluateSearchIntent("What is a poste", "navigate_to_url", googleSearchArgs).allowed, true);
+
+  // Also blocked when hasVerifiedUserSpeechInTurn is false even with a valid transcript
+  assert.equal(
+    evaluateSearchIntent("What is WebRTC", "create_new_tab", googleSearchArgs, { hasVerifiedUserSpeechInTurn: false }).allowed,
+    false
+  );
+
+  // 5. Non-search commands untouched
+  assert.equal(evaluateSearchIntent("Pause", "control_media", { action: "pause" }).allowed, true);
+  assert.equal(evaluateSearchIntent("Next", "scroll_page", { direction: "down" }).allowed, true);
+  assert.equal(evaluateSearchIntent("Mute", "control_media", { action: "mute" }).allowed, true);
+  assert.equal(evaluateSearchIntent("Go to YouTube", "create_new_tab", { url: "https://www.youtube.com" }).allowed, true);
+
+  // 6. System prompt directive & no unguarded server-side googleSearch grounding
+  const sysPrompt = buildSystemInstruction({});
+  assert.ok(sysPrompt.includes(SEARCH_INTENT_GUARD_DIRECTIVE));
+  const setupMsg = buildSetupMessage({
+    model: "models/gemini-4-live",
+    systemInstruction: sysPrompt,
+    toolDeclarations: buildFunctionDeclarations(),
+  });
+  const hasServerGoogleSearch = (setupMsg.setup.tools || []).some((t) => "googleSearch" in t);
+  assert.equal(hasServerGoogleSearch, false, "Unguarded server-side googleSearch grounding must NOT be enabled");
+
+  // 7. offscreen.js wiring check
+  const offscreenSrc = await readFile(path.join(EXT_ROOT, "offscreen.js"), "utf8");
+  assert.ok(offscreenSrc.includes("evaluateSearchIntent("));
+  assert.ok(offscreenSrc.includes("turnUserTranscript"));
+  assert.ok(offscreenSrc.includes("[HandsFree SearchGuard] Blocked non-genuine search:"));
+  assert.ok(offscreenSrc.includes('reason: "no_genuine_search_intent"'));
 });

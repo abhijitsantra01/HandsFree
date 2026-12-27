@@ -617,12 +617,109 @@ export function getStrictnessThreshold(strictness = "balanced") {
   return STRICTNESS_THRESHOLDS[key] ?? STRICTNESS_THRESHOLDS.balanced;
 }
 
+function scoreVoicedFrames(frameSlice, voiceProfile, { threshold, requirePitch, playbackActive = false }) {
+  const uMean = new Array(NUM_MFCC).fill(0);
+  const f0Values = [];
+  let rmsSum = 0;
+  for (const f of frameSlice) {
+    for (let i = 0; i < NUM_MFCC; i += 1) uMean[i] += f.mfcc[i];
+    if (f.f0Hz >= 75 && f.f0Hz <= 350) f0Values.push(f.f0Hz);
+    rmsSum += f.rms;
+  }
+  for (let i = 0; i < NUM_MFCC; i += 1) uMean[i] /= frameSlice.length;
+  const meanRms = rmsSum / frameSlice.length;
+
+  f0Values.sort((a, b) => a - b);
+  const medianF0 = percentile(f0Values, 0.5);
+
+  // 1. Standardized MFCC similarity: diagonal z-score distance + cosine similarity
+  let zSumSq = 0;
+  let dot = 0;
+  let uNormSq = 0;
+  let pNormSq = 0;
+  for (let i = 0; i < NUM_MFCC; i += 1) {
+    const pMean = Number(voiceProfile.mfccMean[i]) || 0;
+    const pStd = Math.max(0.85, Number(voiceProfile.mfccStd[i]) || 0.85);
+    const z = (uMean[i] - pMean) / pStd;
+    zSumSq += z * z;
+    dot += uMean[i] * pMean;
+    uNormSq += uMean[i] * uMean[i];
+    pNormSq += pMean * pMean;
+  }
+  const zDist = Math.sqrt(zSumSq / NUM_MFCC);
+  const zScore = 100 * Math.exp(-Math.max(0, zDist - 0.35) / 2.2);
+  const denom = Math.sqrt(uNormSq) * Math.sqrt(pNormSq);
+  const cosSim = denom > 1e-12 ? Math.max(-1, Math.min(1, dot / denom)) : 0;
+  const cosScore = Math.max(0, Math.min(100, cosSim * 100));
+  const mfccScore = Math.max(0, Math.min(100, 0.65 * zScore + 0.35 * cosScore));
+
+  // 2. Pitch (F0) compatibility across enrolled [f0Min * 0.9, f0Max * 1.1] band
+  const f0Min = Number(voiceProfile.f0Min) || Number(voiceProfile.f0Median) || 0;
+  const f0Max = Number(voiceProfile.f0Max) || Number(voiceProfile.f0Median) || 0;
+  const hasPitchEvidence = f0Min > 0 && f0Max > 0 && medianF0 > 0;
+  const doubleTalkNoPitch = playbackActive && medianF0 <= 0 && mfccScore >= 76;
+
+  let f0Score = requirePitch && !hasPitchEvidence ? 0 : 50;
+  if (hasPitchEvidence) {
+    const lo = f0Min * 0.9;
+    const hi = f0Max * 1.1;
+    if (medianF0 >= lo && medianF0 <= hi) {
+      f0Score = 100;
+    } else {
+      const edge = medianF0 < lo ? lo : hi;
+      const octaveDist = Math.abs(Math.log2(medianF0 / edge));
+      f0Score = Math.max(0, Math.min(100, 100 * Math.exp(-octaveDist * 3.0)));
+    }
+  }
+
+  let score;
+  let pitchCapped = false;
+  if (doubleTalkNoPitch) {
+    // AEC double-talk briefly suppressed pitch extraction on a strong MFCC match;
+    // do not apply the unpitched 0-F0 penalty (conflicting pitch > 0 still caps below).
+    score = Math.round(mfccScore);
+  } else {
+    // Weight MFCC slightly higher on very short clips (< 4 voiced frames) to tolerate noisy F0.
+    const mfccWeight = frameSlice.length < 4 ? 0.8 : 0.72;
+    const f0Weight = frameSlice.length < 4 ? 0.2 : 0.28;
+    score = Math.round(mfccWeight * mfccScore + f0Weight * f0Score);
+    // Pitch-mismatch cap: prevent a strongly different-pitched or unpitched wake clip from passing on MFCC alone.
+    pitchCapped = (frameSlice.length >= 4 || requirePitch) && f0Score < 25;
+    if (pitchCapped) {
+      score = Math.min(score, 68);
+    }
+  }
+
+  const accepted = score >= threshold;
+  const rejectReason = pitchCapped
+    ? "pitch_mismatch"
+    : requirePitch
+      ? "score_below_threshold"
+      : "voice_mismatch";
+  return {
+    accepted,
+    score,
+    mfccScore: Math.round(mfccScore),
+    f0Score: Math.round(doubleTalkNoPitch ? mfccScore : f0Score),
+    medianF0: round(medianF0, 1),
+    meanRms,
+    reason: accepted ? "accepted" : rejectReason,
+  };
+}
+
 export function verifyUtterance(
   pcmChunks,
   voiceProfile,
-  { strictness = "balanced", requireMinVoicedFrames = null, requirePitch = false } = {}
+  {
+    strictness = "balanced",
+    requireMinVoicedFrames = null,
+    requirePitch = false,
+    micSensitivity = "standard",
+    playbackActive = false,
+  } = {}
 ) {
-  const threshold = getStrictnessThreshold(strictness);
+  const baseThreshold = getStrictnessThreshold(strictness);
+  const threshold = playbackActive ? Math.max(64, baseThreshold - 6) : baseThreshold;
   const minVoicedFrames =
     requireMinVoicedFrames !== null && Number.isFinite(Number(requireMinVoicedFrames))
       ? Math.max(1, Number(requireMinVoicedFrames))
@@ -652,7 +749,10 @@ export function verifyUtterance(
   const utterancePeakRms = computePeakFrameRms([samples]);
   const noiseFloor = Math.max(0.0001, Number(voiceProfile.noiseFloorRms) || 0.0007);
   const recThreshold = Number(voiceProfile.recommendedRmsThreshold) || 0.004;
-  const silenceFloor = Math.max(noiseFloor * 2.5, Math.min(recThreshold * 0.65, 0.0012), 0.0006);
+  const sensKey = String(micSensitivity || "standard").toLowerCase();
+  const sensScale = sensKey === "max" ? 0.4 : sensKey === "high" ? 0.6 : 1.0;
+  const baseSilenceFloor = Math.max(noiseFloor * 2.5, Math.min(recThreshold * 0.65, 0.0012), 0.0006);
+  const silenceFloor = Math.max(0.00025, baseSilenceFloor * sensScale);
 
   if (utterancePeakRms < silenceFloor) {
     return {
@@ -668,7 +768,11 @@ export function verifyUtterance(
     };
   }
 
-  const minRms = Math.max(noiseFloor * 1.6, Math.min(recThreshold * 0.8, utterancePeakRms * 0.25));
+  const baseMinRms = Math.max(noiseFloor * 1.6, Math.min(recThreshold * 0.8, utterancePeakRms * 0.25));
+  const minRms =
+    sensScale < 1.0
+      ? Math.max(0.00025, noiseFloor * (1.0 + 0.6 * sensScale), baseMinRms * sensScale)
+      : baseMinRms;
 
   // Extract frames once for two-pass voiced speech collection
   const allFrames = [];
@@ -716,80 +820,46 @@ export function verifyUtterance(
     };
   }
 
-  // Utterance MFCC mean (C1..C12) & median F0
-  const uMean = new Array(NUM_MFCC).fill(0);
-  const f0Values = [];
-  for (const f of voiced) {
-    for (let i = 0; i < NUM_MFCC; i += 1) uMean[i] += f.mfcc[i];
-    if (f.f0Hz >= 75 && f.f0Hz <= 350) f0Values.push(f.f0Hz);
-  }
-  for (let i = 0; i < NUM_MFCC; i += 1) uMean[i] /= voiced.length;
+  // Full-utterance score
+  let best = scoreVoicedFrames(voiced, voiceProfile, { threshold, requirePitch, playbackActive });
+  let bestEndIndex = voiced.length;
 
-  f0Values.sort((a, b) => a - b);
-  const medianF0 = percentile(f0Values, 0.5);
-
-  // 1. Standardized MFCC similarity: diagonal z-score distance + cosine similarity
-  let zSumSq = 0;
-  let dot = 0;
-  let uNormSq = 0;
-  let pNormSq = 0;
-  for (let i = 0; i < NUM_MFCC; i += 1) {
-    const pMean = Number(voiceProfile.mfccMean[i]) || 0;
-    const pStd = Math.max(0.85, Number(voiceProfile.mfccStd[i]) || 0.85);
-    const z = (uMean[i] - pMean) / pStd;
-    zSumSq += z * z;
-    dot += uMean[i] * pMean;
-    uNormSq += uMean[i] * uMean[i];
-    pNormSq += pMean * pMean;
-  }
-  const zDist = Math.sqrt(zSumSq / NUM_MFCC);
-  const zScore = 100 * Math.exp(-Math.max(0, zDist - 0.35) / 2.2);
-  const denom = Math.sqrt(uNormSq) * Math.sqrt(pNormSq);
-  const cosSim = denom > 1e-12 ? Math.max(-1, Math.min(1, dot / denom)) : 0;
-  const cosScore = Math.max(0, Math.min(100, cosSim * 100));
-  const mfccScore = Math.max(0, Math.min(100, 0.65 * zScore + 0.35 * cosScore));
-
-  // 2. Pitch (F0) compatibility across enrolled [f0Min * 0.9, f0Max * 1.1] band
-  const f0Min = Number(voiceProfile.f0Min) || Number(voiceProfile.f0Median) || 0;
-  const f0Max = Number(voiceProfile.f0Max) || Number(voiceProfile.f0Median) || 0;
-  const hasPitchEvidence = f0Min > 0 && f0Max > 0 && medianF0 > 0;
-  let f0Score = requirePitch && !hasPitchEvidence ? 0 : 50;
-  if (hasPitchEvidence) {
-    const lo = f0Min * 0.9;
-    const hi = f0Max * 1.1;
-    if (medianF0 >= lo && medianF0 <= hi) {
-      f0Score = 100;
-    } else {
-      const edge = medianF0 < lo ? lo : hi;
-      const octaveDist = Math.abs(Math.log2(medianF0 / edge));
-      f0Score = Math.max(0, Math.min(100, 100 * Math.exp(-octaveDist * 3.0)));
+  // During active media playback, evaluate sliding contiguous voiced sub-windows (6-8 frames)
+  // so leaked background video frames before/after the user's words don't dilute the voiceprint.
+  if (playbackActive && voiced.length >= 6) {
+    const windowSizes = voiced.length >= 8 ? [6, 8] : [6];
+    for (const winSize of windowSizes) {
+      for (let start = 0; start + winSize <= voiced.length; start += 1) {
+        const end = start + winSize;
+        const cand = scoreVoicedFrames(voiced.subarray ? voiced.subarray(start, end) : voiced.slice(start, end), voiceProfile, {
+          threshold,
+          requirePitch,
+          playbackActive,
+        });
+        const betterAccept = cand.accepted && !best.accepted;
+        const sameAccept = cand.accepted === best.accepted;
+        const betterScore = sameAccept && cand.score > best.score;
+        const tieBreak =
+          sameAccept &&
+          cand.score === best.score &&
+          (cand.meanRms > best.meanRms * 1.05 || (Math.abs(cand.meanRms - best.meanRms) <= best.meanRms * 0.05 && end > bestEndIndex));
+        if (betterAccept || betterScore || tieBreak) {
+          best = cand;
+          bestEndIndex = end;
+        }
+      }
     }
   }
 
-  // Weight MFCC slightly higher on very short clips (< 4 voiced frames) to tolerate noisy F0.
-  const mfccWeight = voiced.length < 4 ? 0.8 : 0.72;
-  const f0Weight = voiced.length < 4 ? 0.2 : 0.28;
-  let score = Math.round(mfccWeight * mfccScore + f0Weight * f0Score);
-  // Pitch-mismatch cap: prevent a strongly different-pitched or unpitched wake clip from passing on MFCC alone.
-  const pitchCapped = (voiced.length >= 4 || requirePitch) && f0Score < 25;
-  if (pitchCapped) {
-    score = Math.min(score, 68);
-  }
-  const accepted = score >= threshold;
-  const rejectReason = pitchCapped
-    ? "pitch_mismatch"
-    : requirePitch
-      ? "score_below_threshold"
-      : "voice_mismatch";
   return {
-    accepted,
-    score,
-    mfccScore: Math.round(mfccScore),
-    f0Score: Math.round(f0Score),
+    accepted: best.accepted,
+    score: best.score,
+    mfccScore: best.mfccScore,
+    f0Score: best.f0Score,
     voicedFrames: voiced.length,
-    medianF0: round(medianF0, 1),
+    medianF0: best.medianF0,
     peakRms: round(utterancePeakRms, 5),
     threshold,
-    reason: accepted ? "accepted" : rejectReason,
+    reason: best.reason,
   };
 }

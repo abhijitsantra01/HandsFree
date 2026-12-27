@@ -117,6 +117,16 @@
               <span class="slider"></span>
             </span>
           </label>
+          <label class="behavior-row" for="auto-duck-media">
+            <span class="behavior-copy">
+              <span class="behavior-label">Auto-Duck Media While Listening</span>
+              <span class="behavior-desc">Temporarily lower playing tab volume while HandsFree is listening, then restore it automatically.</span>
+            </span>
+            <span class="switch">
+              <input id="auto-duck-media" type="checkbox" checked />
+              <span class="slider"></span>
+            </span>
+          </label>
         </div>
 
         <hr class="sub-divider" />
@@ -187,14 +197,25 @@
           </label>
         </div>
 
-        <div class="field" style="margin-top: 12px;">
-          <label for="voice-lock-strictness">Strictness</label>
-          <select id="voice-lock-strictness">
-            <option value="relaxed">Relaxed</option>
-            <option value="balanced" selected>Balanced (Recommended)</option>
-            <option value="strict">Strict</option>
-          </select>
+        <div class="grid2" style="margin-top: 12px;">
+          <div class="field">
+            <label for="voice-lock-strictness">Strictness</label>
+            <select id="voice-lock-strictness">
+              <option value="relaxed">Relaxed</option>
+              <option value="balanced" selected>Balanced (Recommended)</option>
+              <option value="strict">Strict</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="mic-sensitivity">Mic Sensitivity</label>
+            <select id="mic-sensitivity">
+              <option value="standard" selected>Standard (Earbuds / Close Mic)</option>
+              <option value="high">High (Built-in Laptop Mic)</option>
+              <option value="max">Max (Low / Soft Voices)</option>
+            </select>
+          </div>
         </div>
+        <p class="footer-hint" style="margin-top: 8px;">Use High or Max for built-in laptop mics and quiet speech (works best with Voice Lock ON).</p>
 
         <div class="actions-row">
           <button id="train-voice-btn" class="primary" type="button">Train My Voice</button>

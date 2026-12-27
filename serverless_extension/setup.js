@@ -2,6 +2,7 @@ import {
   DEFAULT_CONFIG,
   clampSleepTimeoutSec,
   getConfig,
+  normalizeMicSensitivity,
   normalizeTheme,
   normalizeVoiceLockStrictness,
   resetConfig,
@@ -25,6 +26,7 @@ const responseModeSelect = document.getElementById("response-mode");
 const voiceResponseInput = document.getElementById("voice-response-enabled");
 const allowInterruptionInput = document.getElementById("allow-interruption");
 const showOverlayInput = document.getElementById("show-overlay");
+const autoDuckMediaInput = document.getElementById("auto-duck-media");
 const lightModeToggle = document.getElementById("light-mode-toggle");
 const workerPrimaryInput = document.getElementById("worker-primary-model");
 const workerFallbackInput = document.getElementById("worker-fallback-model");
@@ -43,6 +45,7 @@ const cdpBtn = document.getElementById("cdp-btn");
 const voiceLockPill = document.getElementById("voice-lock-pill");
 const voiceLockEnabledInput = document.getElementById("voice-lock-enabled");
 const voiceLockStrictnessSelect = document.getElementById("voice-lock-strictness");
+const micSensitivitySelect = document.getElementById("mic-sensitivity");
 const trainVoiceBtn = document.getElementById("train-voice-btn");
 const retrainVoiceBtn = document.getElementById("retrain-voice-btn");
 const cancelTrainBtn = document.getElementById("cancel-train-btn");
@@ -95,6 +98,9 @@ function setVoiceMsg(text, isError = false) {
 function updateVoiceLockUi(cfg) {
   voiceLockEnabledInput.checked = Boolean(cfg.voiceLockEnabled);
   voiceLockStrictnessSelect.value = normalizeVoiceLockStrictness(cfg.voiceLockStrictness);
+  if (micSensitivitySelect) {
+    micSensitivitySelect.value = normalizeMicSensitivity(cfg.micSensitivity);
+  }
   currentVoiceProfile = cfg.voiceProfile && typeof cfg.voiceProfile === "object" ? cfg.voiceProfile : null;
   if (currentVoiceProfile) {
     const frames = Number(currentVoiceProfile.voicedFrameCount) || 0;
@@ -235,7 +241,13 @@ async function captureAudioSegments(segments, onProgress) {
 function applyTheme(theme) {
   const normalized = normalizeTheme(theme);
   document.documentElement.dataset.theme = normalized;
-  if (lightModeToggle) {
+  if (autoDuckMediaInput) {
+  autoDuckMediaInput.addEventListener("change", async () => {
+    await persistVoiceSettings({ autoDuckMedia: Boolean(autoDuckMediaInput.checked) });
+  });
+}
+
+if (lightModeToggle) {
     lightModeToggle.checked = normalized === "light";
   }
 }
@@ -256,6 +268,9 @@ async function syncConfigUi() {
   voiceResponseInput.checked = cfg.voiceResponseEnabled !== false;
   allowInterruptionInput.checked = cfg.allowInterruption !== false;
   showOverlayInput.checked = cfg.showOverlay !== false;
+  if (autoDuckMediaInput) {
+    autoDuckMediaInput.checked = cfg.autoDuckMedia !== false;
+  }
   applyTheme(cfg.theme);
   workerPrimaryInput.value = cfg.workerPrimaryModel || DEFAULT_CONFIG.workerPrimaryModel;
   workerFallbackInput.value = cfg.workerFallbackModel || DEFAULT_CONFIG.workerFallbackModel;
@@ -333,6 +348,7 @@ saveBtn.addEventListener("click", async () => {
     voiceResponseEnabled: Boolean(voiceResponseInput.checked),
     allowInterruption: Boolean(allowInterruptionInput.checked),
     showOverlay: Boolean(showOverlayInput.checked),
+    autoDuckMedia: autoDuckMediaInput ? Boolean(autoDuckMediaInput.checked) : true,
     theme: lightModeToggle?.checked ? "light" : "dark",
     workerPrimaryModel: workerPrimaryInput.value.trim() || DEFAULT_CONFIG.workerPrimaryModel,
     workerFallbackModel: workerFallbackInput.value.trim() || DEFAULT_CONFIG.workerFallbackModel,
@@ -412,6 +428,15 @@ voiceLockStrictnessSelect.addEventListener("change", async () => {
   await persistVoiceSettings({ voiceLockStrictness: strictness });
   setVoiceMsg(`Strictness set to ${strictness}.`);
 });
+
+if (micSensitivitySelect) {
+  micSensitivitySelect.addEventListener("change", async () => {
+    const micSensitivity = normalizeMicSensitivity(micSensitivitySelect.value);
+    await persistVoiceSettings({ micSensitivity });
+    const label = micSensitivitySelect.options[micSensitivitySelect.selectedIndex]?.text || micSensitivity;
+    setVoiceMsg(`Mic sensitivity set to ${label}.`);
+  });
+}
 
 const TRAINING_ROUNDS = [
   {
@@ -633,7 +658,8 @@ testVoiceBtn.addEventListener("click", async () => {
       }
     );
     const strictness = normalizeVoiceLockStrictness(voiceLockStrictnessSelect.value);
-    const res = verifyUtterance(sample, currentVoiceProfile, { strictness });
+    const micSensitivity = normalizeMicSensitivity(micSensitivitySelect?.value);
+    const res = verifyUtterance(sample, currentVoiceProfile, { strictness, micSensitivity });
     testResultEl.classList.remove("hidden");
     setPill(testBadgeEl, res.accepted ? "ACCEPTED" : "REJECTED", res.accepted ? "ok" : "err");
     if (res.accepted) {
@@ -669,6 +695,12 @@ cdpBtn.addEventListener("click", async () => {
   await syncCdpUi();
 });
 
+if (autoDuckMediaInput) {
+  autoDuckMediaInput.addEventListener("change", async () => {
+    await persistVoiceSettings({ autoDuckMedia: Boolean(autoDuckMediaInput.checked) });
+  });
+}
+
 if (lightModeToggle) {
   lightModeToggle.addEventListener("change", async () => {
     const theme = lightModeToggle.checked ? "light" : "dark";
@@ -691,6 +723,12 @@ if (typeof chrome !== "undefined" && chrome.storage?.onChanged) {
     }
     if (changes.voiceLockEnabled) {
       voiceLockEnabledInput.checked = Boolean(changes.voiceLockEnabled.newValue);
+    }
+    if (changes.micSensitivity && micSensitivitySelect) {
+      micSensitivitySelect.value = normalizeMicSensitivity(changes.micSensitivity.newValue);
+    }
+    if (changes.autoDuckMedia && autoDuckMediaInput) {
+      autoDuckMediaInput.checked = changes.autoDuckMedia.newValue !== false;
     }
   });
 }

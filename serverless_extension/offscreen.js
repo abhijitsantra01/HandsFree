@@ -3,7 +3,12 @@
  * Direct browser port of backend/voice/gemini_live_client.py.
  */
 
-import { clampSleepTimeoutSec, getConfig, normalizeVoiceLockStrictness } from "./core/config.js";
+import {
+  clampSleepTimeoutSec,
+  getConfig,
+  normalizeMicSensitivity,
+  normalizeVoiceLockStrictness,
+} from "./core/config.js";
 import { resolveModelChain, resolveModelConfig } from "./voice/model_catalog.js";
 import {
   DEFAULT_WAKE_TRAILING_SILENCE_FRAMES,
@@ -12,6 +17,8 @@ import {
   PreLlmVoiceLockGate,
   VadGate,
   WakeStandbyGate,
+  applySensitivityGainToInt16,
+  getSensitivityGain,
   prepareWakeFlushFrames,
 } from "./voice/vad_gate.js";
 import {
@@ -35,6 +42,7 @@ import {
   buildToolResponseMessage,
   buildVideoFrameMessage,
   bytesToBase64,
+  evaluateSearchIntent,
   parsePcmRate,
   pcm16ToFloat32,
 } from "./voice/live_protocol.js";
@@ -89,10 +97,39 @@ const READ_ONLY_LOOP_EXEMPT_TOOLS = new Set([
 ]);
 const turnActionCounts = new Map();
 let turnMutatingCount = 0;
+let hasVerifiedUserSpeechInTurn = false;
+let turnUserTranscript = "";
+let activeOpenTabsSnapshot = "";
+const NOISE_GUARDED_TAB_TOOLS = new Set(["switch_tab", "create_new_tab", "close_tab"]);
+
+function appendTurnTranscript(chunk) {
+  const clean = String(chunk || "").replace(/\s+/g, " ").trim();
+  if (!clean) return;
+  turnUserTranscript = turnUserTranscript
+    ? `${turnUserTranscript} ${clean}`.replace(/\s+/g, " ").trim()
+    : clean;
+}
 
 function resetTurnLoopGuard() {
   turnActionCounts.clear();
   turnMutatingCount = 0;
+}
+
+async function fetchTabSnapshotWithTimeout(timeoutMs = 150) {
+  let timerId = null;
+  try {
+    const res = await Promise.race([
+      chrome.runtime.sendMessage({ type: "GET_TAB_SNAPSHOT" }),
+      new Promise((resolve) => {
+        timerId = setTimeout(() => resolve(null), timeoutMs);
+      }),
+    ]);
+    return res && typeof res.openTabs === "string" ? res.openTabs : "";
+  } catch {
+    return "";
+  } finally {
+    if (timerId !== null) clearTimeout(timerId);
+  }
 }
 
 function buildTurnActionSignature(toolName, args = {}) {
@@ -176,7 +213,8 @@ function measurePcmChunk(base64Data, mimeType) {
 }
 
 // Sleep, auto-wake & Session-Level Voice Lock state
-const MAX_WAKE_QUEUE_FRAMES = 250; // ~8 seconds max @ 32 ms/frame (prevents unbounded RAM growth)
+const SLEEPING_PREROLL_FRAMES = 14; // ~448 ms rolling pre-roll so first syllable is never clipped
+const MAX_WAKE_QUEUE_FRAMES = 180; // ~5.76 s max @ 32 ms/frame (full continuous wake-to-command)
 const WAKE_VERIFY_HOLD_MS = DEFAULT_WAKE_VERIFY_HOLD_MS; // 320 ms first check
 const WAKE_VERIFY_MAX_WAIT_MS = DEFAULT_WAKE_VERIFY_MAX_WAIT_MS; // 950 ms cap
 const WAKE_FRAME_MS = 32;
@@ -184,6 +222,7 @@ const POST_SLEEP_ECHO_COOLDOWN_MS = 350;
 const SPECULATIVE_COOLDOWN_MS = 2000;
 const KEEPALIVE_INTERVAL_MS = 20000;
 const RETRY_DELAY_MS = 250;
+let sleepingPreRoll = [];
 let pendingWakeFrames = [];
 let wakeSpeechEndedDuringConnect = false;
 let usedResumptionHandle = false;
@@ -199,6 +238,7 @@ let reconnectAttempts = 0;
 
 let voiceLockEnabled = false;
 let voiceLockStrictness = "balanced";
+let micSensitivity = "standard";
 let voiceProfile = null;
 let isIntentionalSleepClose = false;
 const voiceLockGate = new PreLlmVoiceLockGate();
@@ -212,6 +252,18 @@ const wakeStandbyGate = new WakeStandbyGate({
   maxQueueFrames: MAX_WAKE_QUEUE_FRAMES,
 });
 
+function encodeOutgoingPcm(pcmInt16) {
+  return bytesToBase64(applySensitivityGainToInt16(pcmInt16, getSensitivityGain(micSensitivity)));
+}
+
+function logVoiceConfig() {
+  const gain = getSensitivityGain(micSensitivity);
+  const liveFloor = vadGate.liveNoiseFloor !== null ? vadGate.liveNoiseFloor.toFixed(4) : "n/a";
+  console.log(
+    `[HandsFree Config ${ts()}] voiceLockEnabled=${voiceLockEnabled}, strictness=${voiceLockStrictness}, micSensitivity=${micSensitivity}, gain=${gain.toFixed(1)}x, threshold=${vadGate.threshold.toFixed(4)}, wakeThreshold=${vadGate.wakeThreshold.toFixed(4)}, liveNoiseFloor=${liveFloor}, profile=${voiceProfile ? `${voiceProfile.voicedFrameCount || 0}f` : "none"}`
+  );
+}
+
 function resetWakeVerification() {
   wakeStandbyGate.reset();
 }
@@ -223,6 +275,9 @@ function applyVoiceLockConfig(cfg = {}) {
   if (typeof cfg.voiceLockStrictness === "string" && cfg.voiceLockStrictness) {
     voiceLockStrictness = normalizeVoiceLockStrictness(cfg.voiceLockStrictness);
   }
+  if (typeof cfg.micSensitivity === "string" && cfg.micSensitivity) {
+    micSensitivity = normalizeMicSensitivity(cfg.micSensitivity);
+  }
   if (Object.prototype.hasOwnProperty.call(cfg, "voiceProfile")) {
     voiceProfile = cfg.voiceProfile && typeof cfg.voiceProfile === "object" ? cfg.voiceProfile : null;
   }
@@ -231,11 +286,12 @@ function applyVoiceLockConfig(cfg = {}) {
     strictness: voiceLockStrictness,
     voiceProfile,
   });
-  vadGate.applyVoiceProfile(voiceProfile, { voiceLockActive: voiceLockGate.isActive() });
+  vadGate.applyVoiceProfile(voiceProfile, {
+    voiceLockActive: voiceLockGate.isActive(),
+    micSensitivity,
+  });
   wakeStandbyGate.reset();
-  console.log(
-    `[HandsFree Config ${ts()}] voiceLockEnabled=${voiceLockEnabled}, strictness=${voiceLockStrictness}, threshold=${vadGate.threshold.toFixed(4)}, wakeThreshold=${vadGate.wakeThreshold.toFixed(4)}, profile=${voiceProfile ? `${voiceProfile.voicedFrameCount || 0}f` : "none"}`
-  );
+  logVoiceConfig();
 }
 
 function clearReconnectTimer() {
@@ -467,6 +523,7 @@ function enterSleepMode(reason = "enter_sleep") {
   voiceLockGate.reset();
   resetWakeVerification();
   pendingToolCalls = 0;
+  sleepingPreRoll = [];
   pendingWakeFrames = [];
   wakeSpeechEndedDuringConnect = false;
   speculativeActive = false;
@@ -474,6 +531,8 @@ function enterSleepMode(reason = "enter_sleep") {
   speculativeEpoch = 0;
   speculativeSetupReady = false;
   awaitingConfirmationReply = false;
+  hasVerifiedUserSpeechInTurn = false;
+  turnUserTranscript = "";
   sessionManager.enterSleep(reason);
   console.log(
     `[HandsFree Sleep ${ts()}] Entered zero-token SLEEP (${reason}); wakeThreshold=${vadGate.wakeThreshold.toFixed(4)}, voiceLock=${voiceLockGate.isActive()}.`
@@ -487,11 +546,11 @@ function flushWakeAudioQueue(ws) {
   pendingWakeFrames = [];
   wakeSpeechEndedDuringConnect = false;
   const prepared = prepareWakeFlushFrames(rawFrames, vadGate.threshold, {
-    maxTrailingSilenceFrames: DEFAULT_WAKE_TRAILING_SILENCE_FRAMES,
+    maxTrailingSilenceFrames: 8,
     inspectTailFrames: DEFAULT_WAKE_TRAILING_SILENCE_FRAMES,
   });
   for (const frame of prepared.frames) {
-    sendJson(ws, buildAudioChunkMessage(bytesToBase64(frame)));
+    sendJson(ws, buildAudioChunkMessage(encodeOutgoingPcm(frame)));
   }
   const sendEnd = endedDuringConnect || prepared.shouldSendStreamEnd;
   console.log(
@@ -515,6 +574,16 @@ async function startMicCapture(epoch) {
       autoGainControl: false,
     },
   });
+
+  const audioTrack = micStream.getAudioTracks?.()[0];
+  if (audioTrack && typeof audioTrack.getSettings === "function") {
+    const s = audioTrack.getSettings();
+    console.log("[HandsFree MicSettings]", {
+      echoCancellation: s.echoCancellation,
+      noiseSuppression: s.noiseSuppression,
+      autoGainControl: s.autoGainControl,
+    });
+  }
 
   if (epoch !== sessionEpoch && sessionManager.state === SessionState.IDLE) {
     stopMicCapture();
@@ -546,6 +615,7 @@ async function startMicCapture(epoch) {
     if (sessionManager.state === SessionState.SLEEPING) {
       const wakeOut = wakeStandbyGate.process(pcmInt16, { manualStop: sessionManager.manualStop });
       if (wakeOut.action === "drop") {
+        sleepingPreRoll = [];
         if (wakeOut.warnMissingProfile) {
           console.warn(
             `[HandsFree Wake ${ts()}] Voice Lock is ON without a trained voiceprint — refusing auto-wake (reason=${wakeOut.result?.reason || "voice_lock_no_profile"}).`
@@ -553,9 +623,24 @@ async function startMicCapture(epoch) {
         }
         return;
       }
+      if (wakeOut.action === "idle") {
+        sleepingPreRoll.push(pcmInt16);
+        if (sleepingPreRoll.length > SLEEPING_PREROLL_FRAMES) {
+          sleepingPreRoll.shift();
+        }
+        return;
+      }
       if (wakeOut.onsetStarted && wakeOut.action === "hold") {
+        // Snapshot pre-onset rolling pre-roll + onset frames cleanly (deduping overlap via reference identity).
+        const seen = new Set(sleepingPreRoll);
+        const onsetExtra = [];
+        for (const f of wakeStandbyGate.bufferFrames || []) {
+          if (!seen.has(f)) onsetExtra.push(f);
+        }
+        pendingWakeFrames = [...sleepingPreRoll, ...onsetExtra].slice(-MAX_WAKE_QUEUE_FRAMES);
+        sleepingPreRoll = [];
         console.log(
-          `[HandsFree Wake ${ts()}] mode=SLEEPING onset energy=${Number(wakeOut.energy || 0).toFixed(4)} >= ${vadGate.wakeThreshold.toFixed(4)} -> verifying...`
+          `[HandsFree Wake ${ts()}] mode=SLEEPING onset energy=${Number(wakeOut.energy || 0).toFixed(4)} >= ${vadGate.wakeThreshold.toFixed(4)} -> verifying (${pendingWakeFrames.length} pre-roll+onset frames)...`
         );
         if (
           voiceLockEnabled &&
@@ -573,7 +658,17 @@ async function startMicCapture(epoch) {
         }
         return;
       }
+      if (wakeOut.action === "hold") {
+        // Continuous zero-gap capture throughout local Voice Lock verification.
+        pendingWakeFrames.push(pcmInt16);
+        if (pendingWakeFrames.length > MAX_WAKE_QUEUE_FRAMES) {
+          pendingWakeFrames.shift();
+        }
+        return;
+      }
       if (wakeOut.action === "reject") {
+        sleepingPreRoll = [];
+        pendingWakeFrames = [];
         if (speculativeActive) {
           speculativeActive = false;
           speculativeConnecting = false;
@@ -584,7 +679,6 @@ async function startMicCapture(epoch) {
           sessionEpoch = sessionManager.nextEpoch();
           setupComplete = false;
           closeActiveSocket();
-          pendingWakeFrames = [];
           console.log(`[HandsFree Wake ${ts()}] Aborted speculative pre-connect (rejected)`);
         }
         const r = wakeOut.result || {};
@@ -606,7 +700,20 @@ async function startMicCapture(epoch) {
       }
       if (wakeOut.action === "wake") {
         resetTurnLoopGuard();
-        pendingWakeFrames = wakeOut.bufferedFrames.slice(-MAX_WAKE_QUEUE_FRAMES);
+        hasVerifiedUserSpeechInTurn = true;
+        turnUserTranscript = "";
+        if (pendingWakeFrames.length > 0) {
+          // Append this wake-trigger frame without duplicating pre-roll / verifying frames already captured.
+          if (pendingWakeFrames[pendingWakeFrames.length - 1] !== pcmInt16) {
+            pendingWakeFrames.push(pcmInt16);
+          }
+          if (pendingWakeFrames.length > MAX_WAKE_QUEUE_FRAMES) {
+            pendingWakeFrames = pendingWakeFrames.slice(-MAX_WAKE_QUEUE_FRAMES);
+          }
+        } else {
+          pendingWakeFrames = [...sleepingPreRoll, ...(wakeOut.bufferedFrames || [])].slice(-MAX_WAKE_QUEUE_FRAMES);
+        }
+        sleepingPreRoll = [];
         wakeSpeechEndedDuringConnect = false;
         const r = wakeOut.result || {};
         console.log(
@@ -693,10 +800,11 @@ async function startMicCapture(epoch) {
       vadGate.isModelSpeaking = false;
       vadGate.micResumeAt = 0;
       resetTurnAudioGate();
+      hasVerifiedUserSpeechInTurn = true;
       sessionManager.touchActivity();
       console.log(`[HandsFree BargeIn ${ts()}] User interrupted playback (${vadEvt.framesToSend.length} frames).`);
       for (const f of vadEvt.framesToSend) {
-        sendJson(socket, buildAudioChunkMessage(bytesToBase64(f)));
+        sendJson(socket, buildAudioChunkMessage(encodeOutgoingPcm(f)));
       }
       return;
     }
@@ -707,16 +815,17 @@ async function startMicCapture(epoch) {
     if (vadEvt.speechStarted) {
       resetTurnAudioGate();
       resetTurnLoopGuard();
+      hasVerifiedUserSpeechInTurn = true;
     }
     if (vadEvt.isSpeech || vadEvt.speechStarted) {
       sessionManager.touchActivity();
     }
     if (vadEvt.speechStarted && vadEvt.preRollFrames.length > 0) {
       for (const pre of vadEvt.preRollFrames) {
-        sendJson(socket, buildAudioChunkMessage(bytesToBase64(pre)));
+        sendJson(socket, buildAudioChunkMessage(encodeOutgoingPcm(pre)));
       }
     }
-    const sent = sendJson(socket, buildAudioChunkMessage(bytesToBase64(pcmInt16)));
+    const sent = sendJson(socket, buildAudioChunkMessage(encodeOutgoingPcm(pcmInt16)));
     if (!sent) {
       // Do NOT replay speech frames across reconnect if a tool call already ran on this turn.
       if (turnMutatingCount === 0) {
@@ -829,6 +938,39 @@ async function handleToolCalls(ws, epoch, functionCalls) {
 
       const fcName = fc.name;
       const fcArgs = fc.args || {};
+
+      // Noise-triggered switch guard: block phantom tab-switching/opening/closing with zero verified user speech in this turn.
+      if (NOISE_GUARDED_TAB_TOOLS.has(fcName) && !hasVerifiedUserSpeechInTurn && !fcArgs.confirmation_id) {
+        console.warn(`[HandsFree NoiseGuard ${ts()}] Blocked ${fcName} (no verified user speech in turn).`);
+        responses.push({
+          id: fc.id,
+          name: fcName,
+          response: { ok: false, success: false, blocked: true, reason: "no_user_speech_in_turn" },
+        });
+        continue;
+      }
+
+      // 2-Layer Search Intent Gate: block searches triggered by noise, coughs, single words, or fragments.
+      const searchCheck = evaluateSearchIntent(turnUserTranscript, fcName, fcArgs, {
+        hasVerifiedUserSpeechInTurn,
+      });
+      if (!searchCheck.allowed) {
+        console.warn(
+          `[HandsFree SearchGuard] Blocked non-genuine search: tool=${fcName}, transcript="${turnUserTranscript}"`
+        );
+        responses.push({
+          id: fc.id,
+          name: fcName,
+          response: {
+            ok: false,
+            blocked: true,
+            reason: "no_genuine_search_intent",
+            message:
+              "The audio did not contain a clear question or explicit search request (likely background noise or a fragment). Stay completely silent and do not retry.",
+          },
+        });
+        continue;
+      }
 
       // Per-turn loop guard: prevent repeated identical mutating calls (e.g., unlimited "next" clicks / duplicate tabs).
       const isReadOnly = READ_ONLY_LOOP_EXEMPT_TOOLS.has(fcName);
@@ -962,6 +1104,7 @@ async function handleServerMessage(ws, epoch, rawData) {
     speculativeEpoch = 0;
     setupComplete = true;
     reconnectAttempts = 0;
+    turnUserTranscript = "";
     resetTurnLoopGuard();
     clearReconnectTimer();
     ensureCaptureContextRunning();
@@ -1000,6 +1143,10 @@ async function handleServerMessage(ws, epoch, rawData) {
     }
     if (sc.inputTranscription?.text) {
       sessionManager.touchActivity();
+      if (String(sc.inputTranscription.text).trim()) {
+        hasVerifiedUserSpeechInTurn = true;
+        appendTurnTranscript(sc.inputTranscription.text);
+      }
       console.log(`[HandsFree Heard] ${sc.inputTranscription.text}`);
     }
     if (sc.outputTranscription?.text) {
@@ -1075,6 +1222,8 @@ async function handleServerMessage(ws, epoch, rawData) {
         }
       }
       resetTurnAudioGate();
+      hasVerifiedUserSpeechInTurn = false;
+      turnUserTranscript = "";
     }
   }
 
@@ -1149,6 +1298,7 @@ async function connectGeminiLive({ isReconnect = false, overrideConfig = null, s
   applyVoiceLockConfig({
     voiceLockEnabled: cfg.voiceLockEnabled,
     voiceLockStrictness: cfg.voiceLockStrictness,
+    micSensitivity: cfg.micSensitivity,
     voiceProfile: cfg.voiceProfile,
   });
 
@@ -1202,6 +1352,11 @@ async function connectGeminiLive({ isReconnect = false, overrideConfig = null, s
 
   if (epoch !== sessionEpoch) return;
 
+  const openTabsSnapshot =
+    (await fetchTabSnapshotWithTimeout(150)) || activeOpenTabsSnapshot || "";
+  if (epoch !== sessionEpoch) return;
+  activeOpenTabsSnapshot = openTabsSnapshot;
+
   const wsUrl = buildLiveWsUrl(apiKey);
   const ws = new WebSocket(wsUrl);
   socket = ws;
@@ -1213,6 +1368,7 @@ async function connectGeminiLive({ isReconnect = false, overrideConfig = null, s
     const systemInstruction = buildSystemInstruction({
       graphSummary: activeContextSummary,
       activeSkillsHint,
+      openTabsSnapshot,
       asyncReasoning: currentModelConfig.asyncReasoning,
       responseMode,
       voiceResponseEnabled,
@@ -1352,6 +1508,7 @@ function stopSession({ sleep = false } = {}) {
   stopSleepTimer();
   sessionEpoch = sessionManager.nextEpoch();
   setupComplete = false;
+  sleepingPreRoll = [];
   pendingWakeFrames = [];
   wakeSpeechEndedDuringConnect = false;
   speculativeActive = false;
@@ -1359,6 +1516,8 @@ function stopSession({ sleep = false } = {}) {
   speculativeEpoch = 0;
   speculativeSetupReady = false;
   awaitingConfirmationReply = false;
+  hasVerifiedUserSpeechInTurn = false;
+  turnUserTranscript = "";
   resetWakeVerification();
   voiceLockGate.reset();
   closeActiveSocket();
@@ -1378,6 +1537,12 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message.type === "OFFSCREEN_START") {
     if (message.contextSummary) activeContextSummary = message.contextSummary;
     if (message.activeSkillsHint) activeSkillsHint = message.activeSkillsHint;
+    if (typeof message.openTabsSnapshot === "string") {
+      activeOpenTabsSnapshot = message.openTabsSnapshot;
+    }
+    if (typeof message.browserAudioPlaying === "boolean") {
+      vadGate.setBrowserAudioPlaying(message.browserAudioPlaying);
+    }
     const apiKey = String(message.config?.geminiApiKey || message.apiKey || "").trim();
     lastSessionConfig = { ...(message.config || {}), geminiApiKey: apiKey };
     console.log(
@@ -1488,13 +1653,34 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         connectGeminiLive({ isReconnect: true, overrideConfig: lastSessionConfig });
       }
     }
-    if (typeof patch.voiceLockEnabled === "boolean" || typeof patch.voiceLockStrictness === "string" || Object.prototype.hasOwnProperty.call(patch, "voiceProfile")) {
+    const hasLockChange =
+      typeof patch.voiceLockEnabled === "boolean" ||
+      typeof patch.voiceLockStrictness === "string" ||
+      Object.prototype.hasOwnProperty.call(patch, "voiceProfile");
+    const hasSensChange = typeof patch.micSensitivity === "string" && patch.micSensitivity.length > 0;
+    if (hasLockChange) {
       applyVoiceLockConfig(patch);
       console.log(
-        `[HandsFree VoiceLock ${ts()}] Config updated (lock=${voiceLockEnabled}, strictness=${voiceLockStrictness}, profile=${voiceProfile ? `${voiceProfile.voicedFrameCount || 0}f` : "none"})`
+        `[HandsFree VoiceLock ${ts()}] Config updated (lock=${voiceLockEnabled}, strictness=${voiceLockStrictness}, micSensitivity=${micSensitivity}, profile=${voiceProfile ? `${voiceProfile.voicedFrameCount || 0}f` : "none"})`
       );
+    } else if (hasSensChange) {
+      micSensitivity = normalizeMicSensitivity(patch.micSensitivity);
+      vadGate.setSensitivity(micSensitivity);
+      logVoiceConfig();
     }
     sendResponse({ ok: true });
+    return false;
+  }
+
+  if (message.type === "OFFSCREEN_MEDIA_STATE") {
+    const playing = Boolean(message.browserAudioPlaying);
+    if (vadGate.browserAudioPlaying !== playing) {
+      vadGate.setBrowserAudioPlaying(playing);
+      console.log(
+        `[HandsFree MediaState ${ts()}] browserAudioPlaying=${playing}, playbackActive=${vadGate.isPlaybackActive()}`
+      );
+    }
+    sendResponse({ ok: true, browserAudioPlaying: playing });
     return false;
   }
 

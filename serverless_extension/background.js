@@ -5,6 +5,8 @@
  */
 
 import {
+  findMatchingOpenTab,
+  getCompactTabSnapshot,
   getSnapshot,
   initTabObserver,
   registerTabObserverListeners,
@@ -25,6 +27,12 @@ import { BrowserTools } from "./core/tools/browser_tools.js";
 import { PageTools } from "./core/tools/page_tools.js";
 import { ToolRegistry } from "./voice/tool_registry.js";
 import { getConfig, saveConfig } from "./core/config.js";
+import {
+  DUCK_MIN_VOLUME,
+  DUCK_TARGET_VOLUME,
+  MediaDuckTracker,
+  USER_OVERRIDE_MEDIA_ACTIONS,
+} from "./core/media_tools.js";
 import { formatContextUpdateText } from "./voice/live_protocol.js";
 import { runComplexTask, runRawCodeTask, stripHeaderIfRequested } from "./core/complex_worker.js";
 import {
@@ -656,7 +664,7 @@ export async function forwardPageAction(tabId, action, params = {}) {
   }
 }
 
-async function executeMediaControlInMainWorld(mediaAction, rawValue) {
+async function executeMediaControlInMainWorld(mediaAction, rawValue, baseVolumePct = null) {
   const req = String(rawValue ?? "").trim();
   const reqLower = req.toLowerCase();
 
@@ -935,10 +943,14 @@ async function executeMediaControlInMainWorld(mediaAction, rawValue) {
     const v = getPrimaryVideo();
     if (!v) return { ok: false, error: "No visible video element found." };
     const ytPlayer = getYtPlayer(v);
-    const prevPct =
+    const livePct =
       ytPlayer && typeof ytPlayer.getVolume === "function"
         ? Math.round(Number(ytPlayer.getVolume()) || 0)
         : Math.round((v.volume ?? 1) * 100);
+    const prevPct =
+      Number.isFinite(baseVolumePct) && baseVolumePct >= 0
+        ? Math.round(baseVolumePct)
+        : livePct;
     let nextPct = prevPct;
     if (mediaAction === "volume_up" || reqLower === "up" || reqLower === "louder" || reqLower === "increase") {
       nextPct = prevPct + 15;
@@ -1188,11 +1200,66 @@ export async function executeBrowserAction(action, params = {}) {
     if (action === "create_new_tab") {
       const targetUrl = typeof params.url === "string" ? params.url.trim() : "";
       const active = params.active ?? true;
+      const forceNew = params.force_new === true;
+      const lowerTarget = targetUrl.toLowerCase();
+      const isBlankTarget =
+        !targetUrl ||
+        lowerTarget === "about:blank" ||
+        lowerTarget.startsWith("chrome://newtab") ||
+        lowerTarget.startsWith("edge://newtab");
       let tab = null;
       let reused = false;
 
+      // Smart existing-tab reuse: switch to an already-open tab for bare sites or exact URLs
+      // unless the caller explicitly passed force_new: true or requested a blank new tab.
+      if (targetUrl && !forceNew && !isBlankTarget) {
+        try {
+          const match = await findMatchingOpenTab({ url: targetUrl });
+          if (match && typeof match.id === "number") {
+            let liveTab = null;
+            try {
+              liveTab = await chrome.tabs.get(match.id);
+            } catch {
+              await initTabObserver({ forceHydrate: true });
+            }
+            if (liveTab && typeof liveTab.id === "number") {
+              await chrome.windows.update(liveTab.windowId, { focused: true });
+              const activated = await chrome.tabs.update(liveTab.id, { active: true });
+              const openTabs = await getCompactTabSnapshot({ maxTabs: 20 });
+              const resolvedUrl = activated?.url || activated?.pendingUrl || liveTab.url || targetUrl;
+              const position = (typeof activated?.index === "number" ? activated.index : liveTab.index || 0) + 1;
+              graphManager.upsertTab({
+                tab_id: liveTab.id,
+                window_id: liveTab.windowId,
+                index: typeof liveTab.index === "number" ? liveTab.index : 0,
+                title: activated?.title || liveTab.title || resolvedUrl,
+                url: resolvedUrl,
+                active: true,
+                status: "complete",
+                restricted: isRestrictedUrl(resolvedUrl),
+                last_updated_ms: Date.now(),
+              });
+              graphManager.graph.active_window_id = liveTab.windowId;
+              graphManager.setActiveTab(liveTab.id, liveTab.windowId);
+              return makeActionResult(true, null, null, {
+                switchedExisting: true,
+                tabId: liveTab.id,
+                tab_id: liveTab.id,
+                window_id: liveTab.windowId,
+                position,
+                title: activated?.title || liveTab.title || "",
+                url: resolvedUrl,
+                open_tabs: openTabs,
+              });
+            }
+          }
+        } catch {
+          // Fall through to blank-tab reuse / chrome.tabs.create
+        }
+      }
+
       // Reuse the current blank/new tab when asked to open a URL in a new tab.
-      if (targetUrl && active) {
+      if (targetUrl && active && !forceNew && !isBlankTarget) {
         try {
           const [curTab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
           const curUrl = (curTab?.url || curTab?.pendingUrl || "").toLowerCase();
@@ -1241,25 +1308,57 @@ export async function executeBrowserAction(action, params = {}) {
       return makeActionResult(true, null, null, {
         tab_id: tab.id,
         window_id: tab.windowId,
+        position: (typeof tab.index === "number" ? tab.index : 0) + 1,
         url: tab.pendingUrl || tab.url || targetUrl || "",
         reused_blank_tab: reused,
+        switchedExisting: false,
       });
     }
 
     if (action === "switch_tab") {
-      const tabId = params.tab_id;
+      let tabId = typeof params.tab_id === "number" ? params.tab_id : null;
+      if (tabId === null && (params.position !== undefined || params.query)) {
+        const match = await findMatchingOpenTab({
+          position: params.position ?? null,
+          query: params.query ?? null,
+        });
+        if (match && typeof match.id === "number") {
+          tabId = match.id;
+        }
+      }
+      if (tabId === null) {
+        const openTabs = await getCompactTabSnapshot({ maxTabs: 20 });
+        return makeActionResult(
+          false,
+          "ERR_TAB_NOT_FOUND",
+          params.position
+            ? `No open tab at position #${params.position}.`
+            : `No open tab matched '${params.query || ""}'.`,
+          { error: "tab_closed", open_tabs: openTabs }
+        );
+      }
       let tab;
       try {
         tab = await chrome.tabs.get(tabId);
       } catch {
-        return makeActionResult(false, "ERR_TAB_NOT_FOUND", `Tab ${tabId} not found.`);
+        await initTabObserver({ forceHydrate: true });
+        const openTabs = await getCompactTabSnapshot({ maxTabs: 20 });
+        return makeActionResult(
+          false,
+          "ERR_TAB_NOT_FOUND",
+          `Tab ${tabId} was already closed.`,
+          { error: "tab_closed", open_tabs: openTabs }
+        );
       }
       await chrome.windows.update(tab.windowId, { focused: true });
       const updated = await chrome.tabs.update(tabId, { active: true });
+      const openTabs = await getCompactTabSnapshot({ maxTabs: 20 });
       return makeActionResult(true, null, null, {
         tab_id: updated.id,
         window_id: updated.windowId,
+        position: (typeof updated.index === "number" ? updated.index : tab.index || 0) + 1,
         active: Boolean(updated.active),
+        open_tabs: openTabs,
       });
     }
 
@@ -1646,11 +1745,12 @@ export async function executeBrowserAction(action, params = {}) {
           return makeActionResult(true, null, null, { action: mediaAction, ...fsResult });
         }
 
+        const baseVolumePct = mediaDuckTracker.getPreDuckVolumePct(tabId);
         const execResults = await chrome.scripting.executeScript({
           target: { tabId },
           world: "MAIN",
           func: executeMediaControlInMainWorld,
-          args: [mediaAction, params.value ?? ""],
+          args: [mediaAction, params.value ?? "", baseVolumePct],
         });
         const evalResult = execResults?.[0]?.result;
         if (!evalResult?.ok && mediaAction === "minimize" && evalResult?.needsFallback) {
@@ -1721,6 +1821,9 @@ export async function executeBrowserAction(action, params = {}) {
             "ERR_ELEMENT_NOT_INTERACTABLE",
             evalResult?.error || "Media control failed."
           );
+        }
+        if (USER_OVERRIDE_MEDIA_ACTIONS.has(mediaAction)) {
+          mediaDuckTracker.markUserOverride(tabId);
         }
         return makeActionResult(true, null, null, { action: mediaAction, ...evalResult });
       } finally {
@@ -1883,6 +1986,162 @@ function buildContextSummaryForVoice() {
   };
 }
 
+const mediaDuckTracker = new MediaDuckTracker();
+let browserAudioPlaying = false;
+
+function duckTabMediaInMainWorld(targetVol, minVol) {
+  const isYt = /(^|\.)(youtube\.com|youtu\.be)$/i.test(location.hostname);
+  const ytPlayer = isYt
+    ? document.querySelector("#movie_player, #shorts-player, .html5-video-player")
+    : null;
+  const mediaEls = Array.from(document.querySelectorAll("video, audio")).filter(
+    (el) => !el.paused && !el.ended && !el.muted
+  );
+
+  // Measure current pre-duck volume
+  let savedVolumePct = null;
+  let savedMuted = false;
+  let method = "html5";
+  if (ytPlayer && typeof ytPlayer.getVolume === "function" && typeof ytPlayer.setVolume === "function") {
+    try {
+      savedMuted = typeof ytPlayer.isMuted === "function" ? Boolean(ytPlayer.isMuted()) : false;
+      if (savedMuted) return { ok: true, skipped: true, reason: "muted" };
+      savedVolumePct = Math.round(Number(ytPlayer.getVolume()) || 0);
+      method = "youtube_player_api";
+    } catch {}
+  }
+  if (savedVolumePct === null) {
+    if (mediaEls.length === 0) return { ok: true, skipped: true, reason: "no_playing_media" };
+    savedVolumePct = Math.round(Math.max(...mediaEls.map((el) => Number(el.volume ?? 1))) * 100);
+  }
+
+  const targetPct = Math.round(Math.max(minVol, targetVol) * 100);
+  if (savedVolumePct <= targetPct) {
+    return { ok: true, skipped: true, reason: "already_low", savedVolumePct };
+  }
+
+  if (!window.__handsFreePreDuck) {
+    window.__handsFreePreDuck = {
+      ytVolumePct: method === "youtube_player_api" ? savedVolumePct : null,
+      elements: mediaEls.map((el) => ({ el, volume: Number(el.volume ?? 1) })),
+    };
+  }
+
+  const clampedVol = Math.max(minVol, targetVol);
+  if (method === "youtube_player_api") {
+    try {
+      ytPlayer.setVolume(targetPct);
+      return { ok: true, ducked: true, savedVolumePct, savedMuted, targetPct, method };
+    } catch {}
+  }
+  for (const el of mediaEls) {
+    try {
+      if (el.volume > clampedVol) el.volume = clampedVol;
+    } catch {}
+  }
+  return { ok: true, ducked: true, savedVolumePct, savedMuted, targetPct, method: "html5" };
+}
+
+function restoreTabMediaInMainWorld(savedVolumePct) {
+  const saved = window.__handsFreePreDuck || null;
+  delete window.__handsFreePreDuck;
+  const isYt = /(^|\.)(youtube\.com|youtu\.be)$/i.test(location.hostname);
+  const ytPlayer = isYt
+    ? document.querySelector("#movie_player, #shorts-player, .html5-video-player")
+    : null;
+  const pct = Math.max(0, Math.min(100, Math.round(Number(saved?.ytVolumePct ?? savedVolumePct ?? 100))));
+  if (ytPlayer && typeof ytPlayer.setVolume === "function") {
+    try {
+      ytPlayer.setVolume(pct);
+      return { ok: true, restored: true, volume: pct, method: "youtube_player_api" };
+    } catch {}
+  }
+  if (saved && Array.isArray(saved.elements)) {
+    for (const item of saved.elements) {
+      try {
+        if (item?.el && Number.isFinite(item.volume)) {
+          item.el.volume = Math.max(0, Math.min(1, item.volume));
+        }
+      } catch {}
+    }
+    return { ok: true, restored: true, volume: pct, method: "html5" };
+  }
+  return { ok: true, skipped: true };
+}
+
+async function refreshBrowserAudioState({ forceNotify = false } = {}) {
+  let next = false;
+  try {
+    const audibleTabs = await chrome.tabs.query({ audible: true });
+    next = Array.isArray(audibleTabs) && audibleTabs.some((t) => typeof t?.id === "number");
+  } catch {
+    next = false;
+  }
+  const changed = next !== browserAudioPlaying;
+  browserAudioPlaying = next;
+  if ((changed || forceNotify) && (await hasOffscreenDocument())) {
+    await chrome.runtime
+      .sendMessage({
+        target: "offscreen",
+        type: "OFFSCREEN_MEDIA_STATE",
+        browserAudioPlaying,
+      })
+      .catch(() => {});
+  }
+  return browserAudioPlaying;
+}
+
+async function duckAudibleTabs() {
+  const cfg = await getConfig();
+  if (cfg.autoDuckMedia === false) return;
+  let audibleTabs = [];
+  try {
+    audibleTabs = await chrome.tabs.query({ audible: true });
+  } catch {
+    return;
+  }
+  for (const tab of audibleTabs || []) {
+    if (typeof tab?.id !== "number") continue;
+    const url = tab.url || tab.pendingUrl || "";
+    if (isRestrictedUrl(url)) continue;
+    try {
+      const execResults = await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        world: "MAIN",
+        func: duckTabMediaInMainWorld,
+        args: [DUCK_TARGET_VOLUME, DUCK_MIN_VOLUME],
+      });
+      const res = execResults?.[0]?.result;
+      if (res?.ducked && Number.isFinite(res.savedVolumePct)) {
+        mediaDuckTracker.recordDuck(tab.id, {
+          savedVolumePct: res.savedVolumePct,
+          savedMuted: Boolean(res.savedMuted),
+          method: res.method || "html5",
+        });
+      }
+    } catch {
+      // Ignore tabs that block scripting
+    }
+  }
+}
+
+async function restoreDuckedTabs() {
+  const entries = mediaDuckTracker.getRestorableEntries();
+  mediaDuckTracker.clearAll();
+  for (const entry of entries) {
+    try {
+      await chrome.scripting.executeScript({
+        target: { tabId: entry.tabId },
+        world: "MAIN",
+        func: restoreTabMediaInMainWorld,
+        args: [entry.savedVolumePct],
+      });
+    } catch {
+      // Tab closed or restricted — ignore safely
+    }
+  }
+}
+
 async function startVoiceListening() {
   await ensureInitialized();
   const cfg = await getConfig();
@@ -1899,18 +2158,23 @@ async function startVoiceListening() {
     return { ok: false, error: voiceState.error };
   }
   await ensureOffscreenDocument();
+  await refreshBrowserAudioState({ forceNotify: false });
   const ctx = buildContextSummaryForVoice();
+  const openTabsSnapshot = await getCompactTabSnapshot({ maxTabs: 20 }).catch(() => "");
   return await chrome.runtime.sendMessage({
     target: "offscreen",
     type: "OFFSCREEN_START",
     config: { ...cfg, geminiApiKey: apiKey },
     apiKey,
+    browserAudioPlaying,
+    openTabsSnapshot,
     contextSummary: ctx.contextSummary,
     activeSkillsHint: ctx.activeSkillsHint,
   });
 }
 
 async function stopVoiceListening({ sleep = false } = {}) {
+  restoreDuckedTabs().catch(() => {});
   if (await hasOffscreenDocument()) {
     await chrome.runtime
       .sendMessage({ target: "offscreen", type: "OFFSCREEN_STOP", sleep })
@@ -1935,6 +2199,7 @@ async function toggleVoiceMute() {
   const nextMuted = !voiceState.muted;
   voiceState = { ...voiceState, muted: nextMuted };
   if (nextMuted) {
+    restoreDuckedTabs().catch(() => {});
     detachAllDebuggers().catch(() => {});
   }
   if (await hasOffscreenDocument()) {
@@ -4344,8 +4609,24 @@ async function executeTool(name, args = {}) {
   if (isUiTool) {
     await syncToolOverlay(true, formatOverlayLabel(name, args));
   }
+const TAB_SNAPSHOT_TOOL_NAMES = new Set([
+  "switch_tab",
+  "create_new_tab",
+  "close_tab",
+  "navigate_to_url",
+  "navigate_history",
+  "get_all_tabs",
+  "get_tab_count",
+]);
+
   try {
-    const res = await toolRegistry.dispatch(name, args);
+    let res = await toolRegistry.dispatch(name, args);
+    if (res && typeof res === "object" && TAB_SNAPSHOT_TOOL_NAMES.has(name) && !res.open_tabs) {
+      const openTabs = await getCompactTabSnapshot({ maxTabs: 20 }).catch(() => "");
+      if (openTabs) {
+        res = { ...res, open_tabs: openTabs };
+      }
+    }
     if (res && typeof res === "object" && res.status === "confirmation_required" && res.confirmation_id) {
       const promptText = String(res.prompt || res.message || `Allow ${name.replace(/_/g, " ")}?`).trim();
       sendReplyPillToActiveTab({
@@ -4423,6 +4704,7 @@ chrome.runtime.onStartup.addListener(async () => {
   await updateVoiceBadge();
   await closeOffscreenDocument();
   await hydrateGraphFromObserver({ forceHydrate: true });
+  await refreshBrowserAudioState();
 });
 
 chrome.tabs.onActivated.addListener((activeInfo) => {
@@ -4434,6 +4716,9 @@ chrome.tabs.onActivated.addListener((activeInfo) => {
 });
 
 chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
+  if (changeInfo?.audible !== undefined) {
+    refreshBrowserAudioState().catch(() => {});
+  }
   if (tab?.active && changeInfo?.status === "complete") {
     scheduleContextSync();
   }
@@ -4481,6 +4766,8 @@ chrome.storage?.onChanged?.addListener((changes, areaName) => {
 });
 
 chrome.tabs.onRemoved.addListener(async (tabId) => {
+  mediaDuckTracker.clearTab(tabId);
+  refreshBrowserAudioState().catch(() => {});
   activeOverlayTasks.delete(tabId);
   const dbg = debuggerPool.get(tabId);
   if (dbg?.detachTimer) {
@@ -4594,6 +4881,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message?.type === "OFFSCREEN_STATUS") {
+    const prevState = voiceState.state;
     voiceState = {
       state: message.state || voiceState.state,
       muted: typeof message.muted === "boolean" ? message.muted : voiceState.muted,
@@ -4603,6 +4891,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     };
     updateVoiceBadge();
     syncObservedTab().catch(() => {});
+    if (voiceState.state === "listening" && !voiceState.muted && prevState !== "listening") {
+      duckAudibleTabs().catch(() => {});
+    }
     if (
       voiceState.muted ||
       voiceState.state === "idle" ||
@@ -4610,6 +4901,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       voiceState.state === "error" ||
       voiceState.state === "sleeping"
     ) {
+      restoreDuckedTabs().catch(() => {});
       hideOverlayEverywhere().catch(() => {});
       detachAllDebuggers().catch(() => {});
     }
@@ -4764,17 +5056,25 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const patch = {};
     if (typeof raw.voiceLockEnabled === "boolean") patch.voiceLockEnabled = raw.voiceLockEnabled;
     if (typeof raw.voiceLockStrictness === "string") patch.voiceLockStrictness = raw.voiceLockStrictness;
+    if (typeof raw.micSensitivity === "string") patch.micSensitivity = raw.micSensitivity;
+    if (typeof raw.autoDuckMedia === "boolean") patch.autoDuckMedia = raw.autoDuckMedia;
     if (Object.prototype.hasOwnProperty.call(raw, "voiceProfile")) {
       patch.voiceProfile = raw.voiceProfile && typeof raw.voiceProfile === "object" ? raw.voiceProfile : null;
     }
     (async () => {
       const cfg = await saveConfig(patch);
+      if (patch.autoDuckMedia === false) {
+        restoreDuckedTabs().catch(() => {});
+      }
       const forwardConfig = {};
       if (Object.prototype.hasOwnProperty.call(patch, "voiceLockEnabled")) {
         forwardConfig.voiceLockEnabled = Boolean(cfg.voiceLockEnabled);
       }
       if (Object.prototype.hasOwnProperty.call(patch, "voiceLockStrictness")) {
         forwardConfig.voiceLockStrictness = cfg.voiceLockStrictness;
+      }
+      if (Object.prototype.hasOwnProperty.call(patch, "micSensitivity")) {
+        forwardConfig.micSensitivity = cfg.micSensitivity;
       }
       if (Object.prototype.hasOwnProperty.call(patch, "voiceProfile")) {
         forwardConfig.voiceProfile = cfg.voiceProfile;
@@ -4792,6 +5092,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         ok: true,
         voiceLockEnabled: Boolean(cfg.voiceLockEnabled),
         voiceLockStrictness: cfg.voiceLockStrictness,
+        micSensitivity: cfg.micSensitivity,
+        autoDuckMedia: cfg.autoDuckMedia !== false,
         voiceProfile: cfg.voiceProfile,
       });
     })().catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
@@ -4911,6 +5213,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       activeTitle: active?.title || active?.domain || "None",
     });
     return false;
+  }
+
+  if (message?.type === "GET_TAB_SNAPSHOT") {
+    getCompactTabSnapshot({ maxTabs: 20 })
+      .then((openTabs) => sendResponse({ ok: true, openTabs }))
+      .catch(() => sendResponse({ ok: false, openTabs: "" }));
+    return true;
   }
 
   if (message?.type === "execute_tool") {

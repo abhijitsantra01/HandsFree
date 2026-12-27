@@ -7,6 +7,8 @@
 
 const LOG_PREFIX = "[HandsFree:Observer]";
 const STORAGE_KEY = "browserState";
+export const TAB_LEDGER_KEY = "hf_tab_ledger_v1";
+const LEDGER_DEBOUNCE_MS = 150;
 
 const RESTRICTED_PREFIXES = [
   "chrome://",
@@ -17,9 +19,282 @@ const RESTRICTED_PREFIXES = [
   "https://chrome.google.com/webstore",
 ];
 
+const BARE_ROOT_PATHS = new Set([
+  "",
+  "/",
+  "/home",
+  "/feed",
+  "/inbox",
+  "/mail",
+  "/mail/u/0",
+  "/mail/u/0/",
+  "/explore",
+]);
+
 /** Serialize all state reads/mutations to prevent race conditions during event bursts. */
 let mutationQueue = Promise.resolve();
 let eventCallback = null;
+let liveLedger = null;
+let ledgerPersistTimer = null;
+
+function extractBareHost(hostname) {
+  return String(hostname || "")
+    .toLowerCase()
+    .replace(/^(www|m|mobile)\./i, "");
+}
+
+function extractHost(rawUrl) {
+  if (!rawUrl) return "";
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol === "chrome:" || u.protocol === "edge:" || u.protocol === "about:") {
+      return `${u.protocol}//${u.hostname || u.pathname}`.replace(/\/+$/, "").toLowerCase();
+    }
+    return u.hostname.toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
+export function normalizeUrlForMatch(rawUrl) {
+  const input = String(rawUrl || "").trim();
+  if (!input) {
+    return { url: "", host: "", bareHost: "", path: "", search: "", isBareRoot: false, normalized: "" };
+  }
+  let parsed;
+  try {
+    parsed = new URL(input);
+  } catch {
+    try {
+      parsed = new URL(`https://${input}`);
+    } catch {
+      return { url: input, host: "", bareHost: "", path: "", search: "", isBareRoot: false, normalized: input.toLowerCase() };
+    }
+  }
+  const host = parsed.hostname.toLowerCase();
+  const bareHost = extractBareHost(host);
+  const path = (parsed.pathname || "/").replace(/\/+$/, "") || "/";
+  const search = parsed.search || "";
+  const isBareRoot = !search && BARE_ROOT_PATHS.has(path.toLowerCase());
+  const normalized = `${parsed.protocol.toLowerCase()}//${bareHost}${path === "/" ? "" : path}${search}`;
+  return { url: input, host, bareHost, path, search, isBareRoot, normalized };
+}
+
+function truncateTitle(title, maxLen = 36) {
+  const clean = String(title || "").replace(/\s+/g, " ").trim();
+  if (clean.length <= maxLen) return clean;
+  return `${clean.slice(0, maxLen - 1).trimEnd()}…`;
+}
+
+function formatHostForSnapshot(rawUrl) {
+  if (!rawUrl) return "";
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol === "chrome:" || u.protocol === "edge:" || u.protocol === "about:") {
+      return `${u.protocol}//${u.hostname || u.pathname}`.replace(/\/+$/, "").toLowerCase();
+    }
+    const bare = extractBareHost(u.hostname);
+    const q = u.searchParams.get("q") || u.searchParams.get("search_query") || "";
+    if (q) {
+      const shortQ = q.replace(/\s+/g, " ").trim().slice(0, 24);
+      return `${bare}?q=${shortQ}`;
+    }
+    return bare;
+  } catch {
+    return "";
+  }
+}
+
+export function buildLedgerFromState(state, prevLedger = null) {
+  const prevTabs = prevLedger?.tabs || {};
+  const tabs = {};
+  const activeWindowId = state?.active_window_id ?? null;
+  const activeTabId = state?.active_tab_id ?? null;
+
+  for (const winNode of Object.values(state?.windows || {})) {
+    const sorted = Object.values(winNode.tabs || {}).sort((a, b) => {
+      if (a.index !== b.index) return a.index - b.index;
+      return a.tab_id - b.tab_id;
+    });
+    for (let i = 0; i < sorted.length; i += 1) {
+      const t = sorted[i];
+      const prev = prevTabs[t.tab_id];
+      const url = t.url || "";
+      const isCurrentlyActive = Boolean(t.active && winNode.window_id === activeWindowId);
+      const lastActiveAt = isCurrentlyActive
+        ? Math.max(Date.now(), prev?.lastActiveAt || 0, t.last_active_at || 0)
+        : (t.last_active_at || prev?.lastActiveAt || t.last_updated_ms || 0);
+      tabs[t.tab_id] = {
+        id: t.tab_id,
+        windowId: t.window_id,
+        index: i,
+        position: i + 1,
+        active: Boolean(t.active),
+        pinned: Boolean(t.pinned),
+        title: t.title || url || "New Tab",
+        url,
+        host: extractHost(url),
+        lastActiveAt,
+      };
+    }
+  }
+
+  return {
+    activeWindowId,
+    activeTabId,
+    tabs,
+  };
+}
+
+function coerceLedger(ledgerOrState) {
+  if (!ledgerOrState || typeof ledgerOrState !== "object") {
+    return { activeWindowId: null, activeTabId: null, tabs: {} };
+  }
+  if (ledgerOrState.tabs && typeof ledgerOrState.tabs === "object") {
+    return ledgerOrState;
+  }
+  if (ledgerOrState.windows && typeof ledgerOrState.windows === "object") {
+    return buildLedgerFromState(ledgerOrState, null);
+  }
+  return { activeWindowId: null, activeTabId: null, tabs: {} };
+}
+
+export function formatCompactTabSnapshot(ledgerOrState, { maxTabs = 20, maxOtherWindowTabs = 5 } = {}) {
+  const ledger = coerceLedger(ledgerOrState);
+  const all = Object.values(ledger.tabs || {});
+  if (all.length === 0) return "";
+
+  const activeWinId = ledger.activeWindowId;
+  const currentWinTabs = all
+    .filter((t) => activeWinId === null || t.windowId === activeWinId)
+    .sort((a, b) => a.position - b.position)
+    .slice(0, maxTabs);
+  const otherWinTabs =
+    activeWinId === null
+      ? []
+      : all
+          .filter((t) => t.windowId !== activeWinId)
+          .sort((a, b) => (b.lastActiveAt || 0) - (a.lastActiveAt || 0))
+          .slice(0, maxOtherWindowTabs);
+
+  const lines = ["OPEN_TABS (active=*, 1-based position):"];
+  for (const t of currentWinTabs) {
+    const star = t.active ? "*" : "";
+    const host = formatHostForSnapshot(t.url);
+    const title = truncateTitle(t.title || host || "New Tab", 36);
+    lines.push(`#${t.position}${star} [id=${t.id}] ${title}${host ? ` (${host})` : ""}`);
+  }
+  for (const t of otherWinTabs) {
+    const host = formatHostForSnapshot(t.url);
+    const title = truncateTitle(t.title || host || "New Tab", 36);
+    lines.push(`#${t.position} [w=${t.windowId} id=${t.id}] ${title}${host ? ` (${host})` : ""}`);
+  }
+  return lines.join("\n");
+}
+
+export function findMatchingOpenTabInLedger(
+  ledgerOrState,
+  { url = null, query = null, position = null, excludeActive = false, activeWindowOnly = false } = {}
+) {
+  const ledger = coerceLedger(ledgerOrState);
+  let candidates = Object.values(ledger.tabs || {});
+  if (candidates.length === 0) return null;
+
+  if (excludeActive) {
+    candidates = candidates.filter((t) => !(t.active && (ledger.activeWindowId === null || t.windowId === ledger.activeWindowId)));
+  }
+
+  // 1. Exact 1-based position lookup in active window
+  if (position !== null && position !== undefined && Number.isFinite(Number(position))) {
+    const pos = Math.round(Number(position));
+    const winTabs = candidates.filter(
+      (t) => ledger.activeWindowId === null || t.windowId === ledger.activeWindowId
+    );
+    return winTabs.find((t) => t.position === pos) || null;
+  }
+
+  if (activeWindowOnly && ledger.activeWindowId !== null) {
+    candidates = candidates.filter((t) => t.windowId === ledger.activeWindowId);
+  }
+
+  // 2. URL matching (bare-host for bare roots; exact normalized URL for specific paths/searches)
+  if (url) {
+    const req = normalizeUrlForMatch(url);
+    if (!req.bareHost && !req.normalized) return null;
+
+    const exactMatches = candidates
+      .filter((t) => {
+        const cur = normalizeUrlForMatch(t.url);
+        return cur.normalized && cur.normalized === req.normalized;
+      })
+      .sort((a, b) => (b.lastActiveAt || 0) - (a.lastActiveAt || 0));
+    if (exactMatches.length > 0) return exactMatches[0];
+
+    if (req.isBareRoot && req.bareHost) {
+      const hostMatches = candidates
+        .filter((t) => normalizeUrlForMatch(t.url).bareHost === req.bareHost)
+        .sort((a, b) => (b.lastActiveAt || 0) - (a.lastActiveAt || 0));
+      if (hostMatches.length > 0) return hostMatches[0];
+    }
+    return null;
+  }
+
+  // 3. Query matching (title, host, bareHost, or URL substring; tie-break by MRU lastActiveAt)
+  if (query) {
+    const needle = String(query).trim().toLowerCase();
+    const needleBare = extractBareHost(needle);
+    if (!needle) return null;
+    const matches = candidates
+      .filter((t) => {
+        const title = String(t.title || "").toLowerCase();
+        const host = String(t.host || "").toLowerCase();
+        const bare = extractBareHost(host);
+        const urlLower = String(t.url || "").toLowerCase();
+        return (
+          title.includes(needle) ||
+          host.includes(needle) ||
+          (needleBare && bare.includes(needleBare)) ||
+          urlLower.includes(needle)
+        );
+      })
+      .sort((a, b) => (b.lastActiveAt || 0) - (a.lastActiveAt || 0));
+    return matches[0] || null;
+  }
+
+  return null;
+}
+
+function persistLedgerNow() {
+  if (ledgerPersistTimer !== null) {
+    clearTimeout(ledgerPersistTimer);
+    ledgerPersistTimer = null;
+  }
+  if (!liveLedger || typeof chrome === "undefined" || !chrome.storage?.session) {
+    return Promise.resolve();
+  }
+  return chrome.storage.session.set({ [TAB_LEDGER_KEY]: liveLedger }).catch(() => {});
+}
+
+function scheduleLedgerPersist() {
+  if (ledgerPersistTimer !== null) {
+    clearTimeout(ledgerPersistTimer);
+  }
+  ledgerPersistTimer = setTimeout(() => {
+    ledgerPersistTimer = null;
+    if (liveLedger && typeof chrome !== "undefined" && chrome.storage?.session) {
+      chrome.storage.session.set({ [TAB_LEDGER_KEY]: liveLedger }).catch(() => {});
+    }
+  }, LEDGER_DEBOUNCE_MS);
+}
+
+function updateLedgerFromState(state, { immediate = false } = {}) {
+  liveLedger = buildLedgerFromState(state, liveLedger);
+  if (immediate) {
+    return persistLedgerNow();
+  }
+  scheduleLedgerPersist();
+  return Promise.resolve();
+}
 
 /**
  * Register a callback invoked with (eventName, payload) after state mutations.
@@ -79,6 +354,7 @@ function normalizeTabStatus(tab) {
  */
 function toTabNode(tab) {
   const url = tab.url || tab.pendingUrl || "";
+  const now = Date.now();
   return {
     tab_id: tab.id,
     window_id: tab.windowId,
@@ -86,9 +362,11 @@ function toTabNode(tab) {
     title: tab.title || url || "New Tab",
     url,
     active: Boolean(tab.active),
+    pinned: Boolean(tab.pinned),
     status: normalizeTabStatus(tab),
     restricted: isRestrictedUrl(url),
-    last_updated_ms: Date.now(),
+    last_updated_ms: now,
+    last_active_at: tab.active ? now : 0,
   };
 }
 
@@ -175,6 +453,7 @@ async function hydrateFromChrome() {
   }
 
   await chrome.storage.session.set({ [STORAGE_KEY]: state });
+  await updateLedgerFromState(state, { immediate: true });
   return state;
 }
 
@@ -182,9 +461,15 @@ async function hydrateFromChrome() {
  * Load persisted state from chrome.storage.session, hydrating if empty.
  */
 async function loadState() {
-  const result = await chrome.storage.session.get(STORAGE_KEY);
+  const result = await chrome.storage.session.get([STORAGE_KEY, TAB_LEDGER_KEY]);
+  if (!liveLedger && result[TAB_LEDGER_KEY] && result[TAB_LEDGER_KEY].tabs) {
+    liveLedger = result[TAB_LEDGER_KEY];
+  }
   const state = result[STORAGE_KEY];
   if (state && typeof state === "object" && state.windows) {
+    if (!liveLedger) {
+      liveLedger = buildLedgerFromState(state, null);
+    }
     return state;
   }
   return hydrateFromChrome();
@@ -193,9 +478,11 @@ async function loadState() {
 /**
  * Persist normalized state to chrome.storage.session.
  * @param {object} state
+ * @param {{ immediateLedger?: boolean }} [opts]
  */
-async function saveState(state) {
+async function saveState(state, { immediateLedger = false } = {}) {
   await chrome.storage.session.set({ [STORAGE_KEY]: state });
+  await updateLedgerFromState(state, { immediate: immediateLedger });
 }
 
 /**
@@ -272,7 +559,7 @@ async function handleTabRemoved(tabId, removeInfo) {
     recomputeActiveTab(state);
   }
 
-  await saveState(state);
+  await saveState(state, { immediateLedger: true });
   emitTabEvent("tab_removed", {
     tab_id: tabId,
     window_id: removeInfo.windowId,
@@ -333,7 +620,9 @@ async function handleTabActivated(activeInfo) {
       // Tab may have closed before get() resolved; ignore gracefully.
     }
   } else {
-    winNode.tabs[tabId].last_updated_ms = Date.now();
+    const now = Date.now();
+    winNode.tabs[tabId].last_updated_ms = now;
+    winNode.tabs[tabId].last_active_at = now;
   }
 
   if (state.active_window_id === windowId || state.active_window_id === null) {
@@ -341,7 +630,7 @@ async function handleTabActivated(activeInfo) {
     state.active_tab_id = tabId;
   }
 
-  await saveState(state);
+  await saveState(state, { immediateLedger: true });
   emitTabEvent("tab_activated", { tab_id: tabId, window_id: windowId });
   console.log(`${LOG_PREFIX} tabs.onActivated:`, { tab_id: tabId, window_id: windowId });
 }
@@ -366,7 +655,7 @@ async function handleTabMoved(tabId, moveInfo) {
   }
 
   reindexWindowTabs(winNode);
-  await saveState(state);
+  await saveState(state, { immediateLedger: true });
   console.log(`${LOG_PREFIX} tabs.onMoved:`, {
     tab_id: tabId,
     window_id: windowId,
@@ -389,7 +678,7 @@ async function handleTabDetached(tabId, detachInfo) {
     state.active_tab_id = null;
   }
 
-  await saveState(state);
+  await saveState(state, { immediateLedger: true });
   console.log(`${LOG_PREFIX} tabs.onDetached:`, {
     tab_id: tabId,
     old_window_id: oldWindowId,
@@ -436,7 +725,7 @@ async function handleTabAttached(tabId, attachInfo) {
     state.active_tab_id = tabId;
   }
 
-  await saveState(state);
+  await saveState(state, { immediateLedger: true });
   console.log(`${LOG_PREFIX} tabs.onAttached:`, {
     tab_id: tabId,
     new_window_id: newWindowId,
@@ -509,7 +798,7 @@ async function handleWindowFocusChanged(windowId) {
   state.active_window_id = windowId;
   recomputeActiveTab(state);
 
-  await saveState(state);
+  await saveState(state, { immediateLedger: true });
   emitTabEvent("window_focus_changed", { window_id: windowId });
   console.log(`${LOG_PREFIX} windows.onFocusChanged:`, {
     active_window_id: state.active_window_id,
@@ -606,4 +895,37 @@ export async function findTabsByTitle(query) {
     return tabs;
   }
   return tabs.filter((tab) => tab.title.toLowerCase().includes(needle));
+}
+
+export async function getTabLedger() {
+  return enqueue(async () => {
+    if (liveLedger && liveLedger.tabs) {
+      return liveLedger;
+    }
+    const state = await loadState();
+    liveLedger = buildLedgerFromState(state, null);
+    return liveLedger;
+  });
+}
+
+export async function getCompactTabSnapshot({ maxTabs = 20, maxOtherWindowTabs = 5 } = {}) {
+  const ledger = await getTabLedger();
+  return formatCompactTabSnapshot(ledger, { maxTabs, maxOtherWindowTabs });
+}
+
+export async function findMatchingOpenTab({
+  url = null,
+  query = null,
+  position = null,
+  excludeActive = false,
+  activeWindowOnly = false,
+} = {}) {
+  const ledger = await getTabLedger();
+  return findMatchingOpenTabInLedger(ledger, {
+    url,
+    query,
+    position,
+    excludeActive,
+    activeWindowOnly,
+  });
 }

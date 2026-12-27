@@ -336,22 +336,26 @@
       position: fixed;
       bottom: 20px;
       right: 20px;
-      max-width: min(340px, calc(100vw - 40px));
-      min-width: 220px;
-      padding: 12px 14px;
-      border-radius: 10px;
+      display: flex;
+      flex-direction: column;
+      max-width: min(440px, calc(100vw - 32px));
+      min-width: 260px;
+      padding: 14px 16px;
+      border-radius: 12px;
       background: #1f1f22;
-      border: 1px solid rgba(255, 255, 255, 0.12);
+      border: 1px solid rgba(255, 255, 255, 0.14);
       color: #f2f2f3;
-      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.36);
+      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.38);
       font-family: "Helvetica Neue", Arial, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-      font-size: 13px;
+      font-size: 15.5px;
+      font-weight: 450;
       line-height: 1.45;
       pointer-events: auto;
       opacity: 0;
       transform: translateY(8px);
       transition: opacity 150ms cubic-bezier(0.2, 0, 0, 1), transform 150ms cubic-bezier(0.2, 0, 0, 1);
       z-index: 2;
+      box-sizing: border-box;
     }
 
     .sd-reply-pill.sd-rp-visible {
@@ -361,22 +365,27 @@
 
     .sd-reply-pill[data-theme="light"] {
       background: #faf8f5;
-      border-color: rgba(39, 34, 28, 0.14);
+      border-color: rgba(39, 34, 28, 0.16);
       color: #211e1a;
-      box-shadow: 0 12px 32px rgba(33, 30, 26, 0.14);
+      box-shadow: 0 14px 36px rgba(33, 30, 26, 0.16);
     }
 
     .sd-rp-top {
       display: flex;
       align-items: flex-start;
       justify-content: space-between;
-      gap: 10px;
+      gap: 12px;
     }
 
     .sd-rp-text {
       margin: 0;
-      font-size: 13px;
-      line-height: 1.42;
+      flex: 1;
+      min-width: 0;
+      font-size: 15.5px;
+      font-weight: 450;
+      line-height: 1.45;
+      white-space: normal;
+      overflow-wrap: anywhere;
       word-break: break-word;
       color: inherit;
     }
@@ -385,12 +394,14 @@
       background: transparent;
       border: none;
       color: #8a8a93;
-      font-size: 15px;
+      font-size: 18px;
       line-height: 1;
-      padding: 1px 4px;
-      border-radius: 5px;
+      padding: 2px 6px;
+      margin: -2px -4px 0 0;
+      border-radius: 6px;
       cursor: pointer;
       flex-shrink: 0;
+      align-self: flex-start;
     }
 
     .sd-rp-close:hover {
@@ -408,8 +419,8 @@
     }
 
     .sd-rp-meta {
-      margin-top: 6px;
-      font-size: 11px;
+      margin-top: 8px;
+      font-size: 12px;
       color: #8a8a93;
       font-family: "Cascadia Mono", ui-monospace, Consolas, monospace;
       letter-spacing: 0.02em;
@@ -424,19 +435,24 @@
       align-items: center;
       justify-content: flex-end;
       gap: 8px;
-      margin-top: 10px;
+      margin-top: 12px;
     }
 
     .sd-rp-btn {
-      height: 30px;
-      padding: 0 12px;
-      border-radius: 7px;
-      border: 1px solid rgba(255, 255, 255, 0.14);
+      padding: 7px 14px;
+      border-radius: 8px;
+      border: 1px solid rgba(255, 255, 255, 0.16);
       background: #28282c;
       color: #f2f2f3;
-      font-size: 12px;
-      font-weight: 550;
+      font-size: 14px;
+      font-weight: 500;
+      line-height: 1.2;
       cursor: pointer;
+    }
+
+    .sd-rp-btn:focus-visible {
+      outline: 2px solid rgba(244, 244, 245, 0.45);
+      outline-offset: 2px;
     }
 
     .sd-rp-btn:hover {
@@ -455,8 +471,12 @@
 
     .sd-reply-pill[data-theme="light"] .sd-rp-btn {
       background: #fffdf8;
-      border-color: rgba(39, 34, 28, 0.16);
+      border-color: rgba(39, 34, 28, 0.18);
       color: #211e1a;
+    }
+
+    .sd-reply-pill[data-theme="light"] .sd-rp-btn:focus-visible {
+      outline-color: rgba(39, 34, 28, 0.45);
     }
 
     .sd-reply-pill[data-theme="light"] .sd-rp-btn:hover {
@@ -474,12 +494,12 @@
     }
 
     .sd-rp-header {
-      font-size: 11px;
+      font-size: 11.5px;
       font-weight: 600;
       text-transform: uppercase;
       letter-spacing: 0.05em;
       color: #fcd34d;
-      margin-bottom: 4px;
+      margin-bottom: 6px;
     }
 
     .sd-reply-pill[data-theme="light"] .sd-rp-header {

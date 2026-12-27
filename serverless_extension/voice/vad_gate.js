@@ -3,7 +3,51 @@
  * 1-to-1 JS port of backend/voice/vad_gate.py with speaker-to-mic echo gating.
  */
 
+import { normalizeMicSensitivity } from "../core/config.js";
 import { verifyUtterance } from "./speaker_verifier.js";
+
+export const SENSITIVITY_GAINS = Object.freeze({
+  standard: 1.0,
+  high: 1.8,
+  max: 2.6,
+});
+
+export const OPEN_VAD_WAKE_FLOORS = Object.freeze({
+  standard: 0.003,
+  high: 0.002,
+  max: 0.0014,
+});
+
+export function getSensitivityGain(micSensitivity = "standard") {
+  const key = normalizeMicSensitivity(micSensitivity);
+  return SENSITIVITY_GAINS[key] ?? 1.0;
+}
+
+/**
+ * Soft-clipped digital voice boost for outgoing Gemini Live PCM audio.
+ * Returns the original Int16Array untouched when gain <= 1.0 (zero extra work).
+ * Raw unboosted PCM should continue feeding VadGate and WakeStandbyGate.
+ */
+export function applySensitivityGainToInt16(int16Frame, gain = 1.0) {
+  const g = Number(gain);
+  if (!Number.isFinite(g) || g <= 1.0) {
+    return int16Frame;
+  }
+  const src =
+    int16Frame instanceof Int16Array
+      ? int16Frame
+      : new Int16Array(
+          int16Frame.buffer || int16Frame,
+          int16Frame.byteOffset || 0,
+          Math.floor((int16Frame.byteLength || 0) / 2)
+        );
+  const out = new Int16Array(src.length);
+  for (let i = 0; i < src.length; i += 1) {
+    const scaled = Math.tanh((src[i] / 32768) * g) * 32767;
+    out[i] = Math.max(-32767, Math.min(32767, Math.round(scaled)));
+  }
+  return out;
+}
 
 export const SAMPLE_RATE = 16000;
 export const FRAME_SAMPLES = 512; // 32 ms @ 16 kHz
@@ -81,6 +125,27 @@ export class VadGate {
     this.isModelSpeaking = false;
     this.micResumeAt = 0;
     this.pendingToolCalls = 0;
+
+    // Sensitivity preset & adaptive ambient noise-floor state
+    this.micSensitivity = "standard";
+    this._voiceProfile = null;
+    this._voiceLockActive = true;
+    this.liveNoiseFloor = null;
+    this._baseNoiseFloor = null;
+    this.browserAudioPlaying = false;
+  }
+
+  setBrowserAudioPlaying(playing) {
+    this.browserAudioPlaying = Boolean(playing);
+  }
+
+  isPlaybackActive() {
+    if (this.browserAudioPlaying) return true;
+    const base = this._baseNoiseFloor || 0.0007;
+    if (this.liveNoiseFloor !== null && this.liveNoiseFloor > Math.max(base * 2.8, 0.0025)) {
+      return true;
+    }
+    return false;
   }
 
   setAllowInterruption(enabled) {
@@ -89,35 +154,98 @@ export class VadGate {
     this._bargeInConsecutiveCount = 0;
   }
 
+  setSensitivity(micSensitivity) {
+    this.micSensitivity = normalizeMicSensitivity(micSensitivity);
+    this._recomputeThresholds();
+  }
+
   /**
    * Adapt BOTH speech (LISTENING) and wake (SLEEPING) thresholds to the calibrated
-   * room noise floor so real-mic autoGainControl:false levels (0.002-0.006 RMS)
-   * work identically in LISTENING and SLEEPING instead of clamping to 0.015.
+   * (or live EMA-tracked) room noise floor and active micSensitivity preset.
    * Restores base thresholds when no valid voiceProfile is present.
    */
-  applyVoiceProfile(voiceProfile, { voiceLockActive = true } = {}) {
+  applyVoiceProfile(voiceProfile, { voiceLockActive = true, micSensitivity = undefined } = {}) {
+    this._voiceProfile = voiceProfile && typeof voiceProfile === "object" ? voiceProfile : null;
+    this._voiceLockActive = Boolean(voiceLockActive);
+    if (micSensitivity !== undefined) {
+      this.micSensitivity = normalizeMicSensitivity(micSensitivity);
+    }
+    const rawFloor = Number(this._voiceProfile?.noiseFloorRms);
+    if (Number.isFinite(rawFloor) && rawFloor > 0) {
+      this._baseNoiseFloor = Math.max(0.0001, rawFloor);
+      this.liveNoiseFloor = this._baseNoiseFloor;
+    } else {
+      this._baseNoiseFloor = null;
+      this.liveNoiseFloor = null;
+    }
+    this._recomputeThresholds();
+  }
+
+  _recomputeThresholds() {
+    const voiceProfile = this._voiceProfile;
     const rec = Number(voiceProfile?.recommendedRmsThreshold);
     const hasRec = Number.isFinite(rec) && rec > 0;
-    const rawFloor = Number(voiceProfile?.noiseFloorRms);
+    const rawFloor = Number(this.liveNoiseFloor ?? voiceProfile?.noiseFloorRms);
     const hasNoiseFloor = Number.isFinite(rawFloor) && rawFloor > 0;
 
     if (hasRec || hasNoiseFloor) {
       const effectiveRec = hasRec ? rec : 0.004;
       const noiseFloor = Math.max(0.0001, hasNoiseFloor ? rawFloor : 0.0007);
-      const calibrated =
-        !hasNoiseFloor && hasRec && effectiveRec > this.baseThreshold
-          ? effectiveRec
-          : Math.max(noiseFloor * 3.0, Math.min(effectiveRec * 0.75, 0.003), 0.001);
-      const wakeLocked =
-        !hasNoiseFloor && hasRec && effectiveRec > this.baseWakeThreshold
-          ? effectiveRec
-          : Math.max(noiseFloor * 3.5, Math.min(effectiveRec * 0.85, 0.0032), 0.0012);
+      const sens = normalizeMicSensitivity(this.micSensitivity);
+      const openFloor = OPEN_VAD_WAKE_FLOORS[sens] ?? OPEN_VAD_WAKE_FLOORS.standard;
+
+      let calibrated;
+      let wakeLocked;
+      if (sens === "max") {
+        calibrated =
+          !hasNoiseFloor && hasRec && effectiveRec > this.baseThreshold
+            ? effectiveRec
+            : Math.max(noiseFloor * 1.7, Math.min(effectiveRec * 0.4, 0.0014), 0.00045);
+        wakeLocked =
+          !hasNoiseFloor && hasRec && effectiveRec > this.baseWakeThreshold
+            ? effectiveRec
+            : Math.max(noiseFloor * 1.8, Math.min(effectiveRec * 0.45, 0.0016), 0.00045);
+      } else if (sens === "high") {
+        calibrated =
+          !hasNoiseFloor && hasRec && effectiveRec > this.baseThreshold
+            ? effectiveRec
+            : Math.max(noiseFloor * 2.2, Math.min(effectiveRec * 0.55, 0.002), 0.00065);
+        wakeLocked =
+          !hasNoiseFloor && hasRec && effectiveRec > this.baseWakeThreshold
+            ? effectiveRec
+            : Math.max(noiseFloor * 2.4, Math.min(effectiveRec * 0.62, 0.0022), 0.0007);
+      } else {
+        calibrated =
+          !hasNoiseFloor && hasRec && effectiveRec > this.baseThreshold
+            ? effectiveRec
+            : Math.max(noiseFloor * 3.0, Math.min(effectiveRec * 0.75, 0.003), 0.001);
+        wakeLocked =
+          !hasNoiseFloor && hasRec && effectiveRec > this.baseWakeThreshold
+            ? effectiveRec
+            : Math.max(noiseFloor * 3.5, Math.min(effectiveRec * 0.85, 0.0032), 0.0012);
+      }
       this.threshold = calibrated;
-      this.wakeThreshold = voiceLockActive ? wakeLocked : Math.max(wakeLocked, 0.003);
+      this.wakeThreshold = this._voiceLockActive ? wakeLocked : Math.max(wakeLocked, openFloor);
     } else {
       this.threshold = this.baseThreshold;
       this.wakeThreshold = this.baseWakeThreshold;
     }
+  }
+
+  /**
+   * Slowly adapt liveNoiseFloor on clearly quiet non-onset frames in SLEEPING
+   * so switching mics or laptop fan spin-up/down self-adjusts in ~1-2 s.
+   */
+  updateLiveNoiseFloor(rms, { alpha = 0.05 } = {}) {
+    if (!this._baseNoiseFloor || !Number.isFinite(rms) || rms < 0) return false;
+    if (this.inSpeech || rms >= this.wakeThreshold * 0.85) return false;
+    const minFloor = Math.max(0.0001, this._baseNoiseFloor * 0.5);
+    const maxFloor = Math.max(this._baseNoiseFloor * 4.0, 0.004);
+    const prev = this.liveNoiseFloor ?? this._baseNoiseFloor;
+    const next = prev * (1 - alpha) + rms * alpha;
+    this.liveNoiseFloor = Math.min(maxFloor, Math.max(minFloor, next));
+    this._recomputeThresholds();
+    return true;
   }
 
   setModelSpeaking(speaking, now = null) {
@@ -178,10 +306,14 @@ export class VadGate {
       return { wakeTriggered: false, energy: 0, frames: [] };
     }
 
-    const effectiveThreshold =
+    const baseEffectiveThreshold =
       minThreshold !== null && Number.isFinite(Number(minThreshold))
         ? Math.max(this.wakeThreshold, Number(minThreshold))
         : this.wakeThreshold;
+    const playbackActive = this.isPlaybackActive();
+    const effectiveThreshold = playbackActive
+      ? Math.max(baseEffectiveThreshold, (this.liveNoiseFloor || 0) * 1.65)
+      : baseEffectiveThreshold;
     const energy = this._scoreFrame(pcmInt16);
     const detected = energy >= effectiveThreshold;
     const strongDetected = energy >= effectiveThreshold * 1.5;
@@ -196,9 +328,14 @@ export class VadGate {
       this._wakeConsecutiveCount += 1;
       this._wakeOnsetBuffer.push(pcmInt16);
       const consecutiveTrigger = this._wakeConsecutiveCount >= this.wakeConsecutiveFrames;
+      const maxSensitivityOnset =
+        allowSoftOnset &&
+        this.micSensitivity === "max" &&
+        (this._wakeConsecutiveCount >= 2 || recentHitCount >= 2);
       const softOnsetTrigger =
         allowSoftOnset &&
-        ((strongDetected && this._wakeConsecutiveCount >= 2) ||
+        (maxSensitivityOnset ||
+          (strongDetected && this._wakeConsecutiveCount >= 2) ||
           recentHitCount >= Math.min(3, this.wakeConsecutiveFrames));
       if (consecutiveTrigger || softOnsetTrigger) {
         const frames = [...this._preRoll, ...this._wakeOnsetBuffer];
@@ -228,6 +365,8 @@ export class VadGate {
       this._wakeOnsetBuffer = [];
     }
     this._wakeConsecutiveCount = 0;
+    // Track ambient room floor only on clearly quiet non-onset frames.
+    this.updateLiveNoiseFloor(energy);
     this._pushPreRoll(pcmInt16);
     return { wakeTriggered: false, energy, frames: [] };
   }
@@ -551,7 +690,7 @@ export function prepareWakeFlushFrames(
   frames,
   threshold = DEFAULT_RMS_THRESHOLD,
   {
-    maxTrailingSilenceFrames = DEFAULT_WAKE_TRAILING_SILENCE_FRAMES,
+    maxTrailingSilenceFrames = 8,
     inspectTailFrames = DEFAULT_WAKE_TRAILING_SILENCE_FRAMES,
   } = {}
 ) {
@@ -673,12 +812,30 @@ export class WakeStandbyGate {
         if (atFirstCheck || atRecheck || atMaxWait) {
           this.hasCheckedOnce = true;
           this.framesSinceLastCheck = 0;
-          const normalizedChunks = this.verifyFrames.map(pcmChunkToFloat32);
+          const playbackActive = this.vadGate.isPlaybackActive();
+          let candidateFrames = this.verifyFrames;
+          if (playbackActive && candidateFrames.length > 0) {
+            const spikeThreshold = Math.max(
+              this.vadGate.wakeThreshold,
+              (this.vadGate.liveNoiseFloor || 0) * 1.5
+            );
+            const firstSpikeIdx = candidateFrames.findIndex(
+              (f) => computeInt16Rms(f) >= spikeThreshold
+            );
+            if (firstSpikeIdx > 0) {
+              candidateFrames = candidateFrames.slice(firstSpikeIdx);
+            } else if (candidateFrames.length > 24) {
+              candidateFrames = candidateFrames.slice(-24);
+            }
+          }
+          const normalizedChunks = candidateFrames.map(pcmChunkToFloat32);
           const verifyFrameCount = normalizedChunks.length;
           const res = this._verifyFn(normalizedChunks, this.voiceLockGate.voiceProfile, {
             strictness: this.voiceLockGate.strictness,
             requireMinVoicedFrames: 4,
             requirePitch: true,
+            micSensitivity: this.vadGate.micSensitivity,
+            playbackActive,
           });
           if (res?.accepted && !manualStop) {
             const bufferedFrames = this.bufferFrames.slice(-this.maxQueueFrames);
@@ -714,8 +871,11 @@ export class WakeStandbyGate {
       return { action: "idle", bufferedFrames: [], result: null, verifyFrameCount: 0, onsetStarted: false, energy: wakeEvt.energy, lockActive: true };
     }
 
-    // Open-VAD wake (Voice Lock OFF): enforce a firmer 0.0030 floor so faint clicks don't trigger.
-    const wakeEvt = this.vadGate.processWakeFrame(frame, null, { minThreshold: 0.003 });
+    // Open-VAD wake (Voice Lock OFF): enforce firmer sensitivity-scaled floor so faint clicks don't trigger.
+    const openFloor =
+      OPEN_VAD_WAKE_FLOORS[normalizeMicSensitivity(this.vadGate.micSensitivity)] ??
+      OPEN_VAD_WAKE_FLOORS.standard;
+    const wakeEvt = this.vadGate.processWakeFrame(frame, null, { minThreshold: openFloor });
     if (wakeEvt.wakeTriggered && !manualStop) {
       const bufferedFrames = wakeEvt.frames.slice(-this.maxQueueFrames);
       return { action: "wake", bufferedFrames, result: null, verifyFrameCount: bufferedFrames.length, onsetStarted: true, energy: wakeEvt.energy, lockActive: false };

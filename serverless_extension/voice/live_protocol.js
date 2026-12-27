@@ -75,14 +75,154 @@ export const VOICE_REPLIES_OFF_GUARD =
   "or permission requests, and still say NOTHING on routine tool actions when Quiet Mode is enabled. " +
   "Once a requested single-shot action (next, scroll, open tab, search, mute, click) succeeds, STOP calling tools immediately and wait for the user.";
 
+export const OPEN_TABS_DIRECTIVE =
+  "OPEN_TABS shows currently open tabs and their 1-based positions (#1, #2, ...). " +
+  "When the user says 'go to <site>' or 'open <site>' and that site is already in OPEN_TABS, " +
+  "call switch_tab (by tab_id or position) instead of creating a new tab. " +
+  "Only set force_new: true if the user explicitly says 'new tab', 'another tab', or 'duplicate'. " +
+  "If a tab was closed, it is removed from OPEN_TABS; never switch to a closed tab.";
+
+export const SEARCH_INTENT_GUARD_DIRECTIVE =
+  "NEVER search online, look up topics, or open a search engine tab from background noise, coughs, single words, mumbling, or unclear audio fragments. " +
+  "ONLY perform an online search when the user speaks a clear, genuine question or explicit search request — such as 'What is...', 'How to...', 'Can you tell me...', 'Who is...', 'Explain...', 'Search for...', or 'Look up...'. " +
+  "If the audio is unclear, fragmentary, or sounds like ambient room noise, stay completely silent and call ZERO tools.";
+
+const DEDICATED_SEARCH_TOOLS = new Set(["web_search", "google_search", "search_web"]);
+
+const SEARCH_FILLER_WORDS = new Set([
+  "uh", "um", "umm", "hmm", "hm", "ah", "eh", "oh", "okay", "ok",
+  "yes", "no", "yeah", "yep", "nope", "hey", "hi", "hello", "wait",
+  "stop", "like", "well", "so", "erm", "huh", "the", "a", "an",
+]);
+
+const SEARCH_QUESTION_RE =
+  /\b(what is|what's|what are|what was|what were|what does|what do|how to|how do|how does|how can|how much|how many|how long|how far|who is|who's|who are|who was|where is|where's|where are|where can|when is|when's|when did|when was|when does|why is|why are|why does|why did|which is|which one|can you tell me|could you tell me|tell me about|tell me what|tell me how|tell me who|explain|define|meaning of|difference between|compare|summarize|kya hai|kaise kare|kaise hota|batao|batana|kitna)\b/i;
+
+const SEARCH_COMMAND_RE =
+  /\b(open search for|search for|search|google|look up|find out|find me|check online|check the weather|check the price|check the score|latest news|price of|weather in)\s+\S+/i;
+
+const YOUTUBE_SEARCH_COMMAND_RE =
+  /\b(play|find)\s+\S+/i;
+
+export function isSearchToolCall(toolName, args = {}) {
+  const name = String(toolName || "").trim().toLowerCase();
+  if (DEDICATED_SEARCH_TOOLS.has(name)) {
+    return true;
+  }
+  if (name !== "create_new_tab" && name !== "navigate_to_url") {
+    return false;
+  }
+  const rawUrl = String(args?.url || "").trim();
+  if (!rawUrl) return false;
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  const host = parsed.hostname.toLowerCase();
+  const path = (parsed.pathname || "/").toLowerCase();
+  const sp = parsed.searchParams;
+
+  if (/(^|\.)google\.[a-z.]+$/i.test(host) && path.startsWith("/search") && sp.has("q")) return true;
+  if (/(^|\.)bing\.com$/i.test(host) && path.startsWith("/search") && sp.has("q")) return true;
+  if (/(^|\.)duckduckgo\.com$/i.test(host) && (path === "/" || path === "") && sp.has("q")) return true;
+  if (/(^|\.)search\.yahoo\.com$/i.test(host) && path.startsWith("/search")) return true;
+  if (/(^|\.)youtube\.com$/i.test(host) && path.startsWith("/results") && sp.has("search_query")) return true;
+  if (/(^|\.)perplexity\.ai$/i.test(host) && path.startsWith("/search")) return true;
+  return false;
+}
+
+/**
+ * Deterministic client-side Search Intent Gate.
+ * Blocks online searches triggered by ambient noise, coughs, single words,
+ * or unclear fragments while leaving non-search commands completely untouched.
+ */
+export function evaluateSearchIntent(
+  transcript,
+  toolName,
+  args = {},
+  { hasVerifiedUserSpeechInTurn = true } = {}
+) {
+  if (!isSearchToolCall(toolName, args)) {
+    return { allowed: true, isSearchCall: false, reason: "not_search_call" };
+  }
+  if (!hasVerifiedUserSpeechInTurn) {
+    return { allowed: false, isSearchCall: true, reason: "no_verified_user_speech", normalized: "" };
+  }
+
+  const rawClean = String(transcript || "")
+    .replace(/[\u200B-\u200D\uFEFF]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!rawClean) {
+    return { allowed: false, isSearchCall: true, reason: "empty_transcript", normalized: "" };
+  }
+
+  const stripped = rawClean.replace(/[^\p{L}\p{N}\s']/gu, " ").replace(/\s+/g, " ").trim();
+  const words = stripped ? stripped.split(" ") : [];
+  const meaningfulWords = words.filter((w) => {
+    const lw = w.toLowerCase();
+    return lw.length > 0 && !SEARCH_FILLER_WORDS.has(lw);
+  });
+
+  if (meaningfulWords.length < 2) {
+    return {
+      allowed: false,
+      isSearchCall: true,
+      reason: "too_few_words",
+      normalized: rawClean,
+    };
+  }
+
+  const isQuestion = SEARCH_QUESTION_RE.test(rawClean);
+  const isCommand = SEARCH_COMMAND_RE.test(rawClean);
+  const isYtSearch =
+    /youtube\.com\/results/i.test(String(args?.url || "")) &&
+    YOUTUBE_SEARCH_COMMAND_RE.test(rawClean);
+  const isExplicitQuestionPunct = rawClean.endsWith("?") && meaningfulWords.length >= 3;
+
+  // Reject isolated non-Latin noise hallucinations unless they contain real multi-word query structure
+  const hasLatin = /[a-zA-Z]/.test(stripped);
+  if (!hasLatin && !isExplicitQuestionPunct) {
+    return {
+      allowed: false,
+      isSearchCall: true,
+      reason: "non_latin_fragment",
+      normalized: rawClean,
+    };
+  }
+
+  if (isQuestion || isCommand || isYtSearch || isExplicitQuestionPunct) {
+    return {
+      allowed: true,
+      isSearchCall: true,
+      reason: isQuestion
+        ? "question_intent"
+        : isCommand || isYtSearch
+          ? "explicit_search_command"
+          : "question_punctuation",
+      normalized: rawClean,
+    };
+  }
+
+  return {
+    allowed: false,
+    isSearchCall: true,
+    reason: "no_genuine_search_intent",
+    normalized: rawClean,
+  };
+}
+
 export function buildSystemInstruction({
   graphSummary = "",
   activeSkillsHint = "",
+  openTabsSnapshot = "",
   asyncReasoning = false,
   responseMode = "quiet",
   voiceResponseEnabled = true,
 } = {}) {
-  const parts = [SYSTEM_INSTRUCTION];
+  const parts = [SYSTEM_INSTRUCTION, SEARCH_INTENT_GUARD_DIRECTIVE];
   if (responseMode === "quiet") {
     parts.push(QUIET_MODE_GUARD);
   }
@@ -97,6 +237,9 @@ export function buildSystemInstruction({
   }
   if (activeSkillsHint) {
     parts.push(`Active site skills: ${activeSkillsHint}`);
+  }
+  if (openTabsSnapshot) {
+    parts.push(`${OPEN_TABS_DIRECTIVE}\n${openTabsSnapshot}`);
   }
   return parts.join(" ");
 }

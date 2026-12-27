@@ -77,14 +77,18 @@ export function buildFunctionDeclarations(behavior = "BLOCKING") {
     {
       name: "switch_tab",
       description:
-        "Activate a Chrome tab by tab_id or title/domain query (e.g. query='YouTube') and focus its window.",
+        "Activate a Chrome tab by tab_id, 1-based position in the current window (from OPEN_TABS), or title/domain query (e.g. query='YouTube') and focus its window.",
       behavior: resolvedBehavior,
       parameters: {
         type: "OBJECT",
         properties: {
           tab_id: {
             type: "INTEGER",
-            description: "Target tab_id from get_all_tabs.",
+            description: "Target tab_id from OPEN_TABS or get_all_tabs.",
+          },
+          position: {
+            type: "INTEGER",
+            description: "1-based tab position in the current window (e.g. 1, 2, 3 from OPEN_TABS).",
           },
           query: {
             type: "STRING",
@@ -96,7 +100,7 @@ export function buildFunctionDeclarations(behavior = "BLOCKING") {
     {
       name: "create_new_tab",
       description:
-        "Open ONE new Chrome tab directly to an http/https URL (e.g. https://www.google.com/search?q=... for 'search X in a new tab', or https://www.instagram.com for 'open Instagram in a new tab'). Never open google.com first as a separate step. Automatically reuses the active tab if it is currently a blank newtab.",
+        "Open ONE new Chrome tab directly to an http/https URL (e.g. https://www.google.com/search?q=... for 'search X in a new tab', or https://www.instagram.com for 'open Instagram in a new tab'). Never open google.com first as a separate step. Automatically switches to an already-open tab for that bare site (unless force_new is true) and reuses the active tab if it is currently a blank newtab.",
       behavior: resolvedBehavior,
       parameters: {
         type: "OBJECT",
@@ -108,6 +112,11 @@ export function buildFunctionDeclarations(behavior = "BLOCKING") {
           active: {
             type: "BOOLEAN",
             description: "Whether to focus the newly created tab.",
+          },
+          force_new: {
+            type: "BOOLEAN",
+            description:
+              "Set true ONLY when the user explicitly asks for a new/another/duplicate tab. Otherwise an already-open tab for that site will be switched to automatically.",
           },
         },
       },

@@ -229,3 +229,96 @@ export async function runDeterministicFullscreen({
     blurredInput: Boolean(prep.blurredInput),
   };
 }
+
+// ---------------------------------------------------------------------------
+// Auto-Ducking Media State Helpers (pure, unit-testable)
+// ---------------------------------------------------------------------------
+
+export const DUCK_TARGET_VOLUME = 0.18;
+export const DUCK_MIN_VOLUME = 0.15;
+export const USER_OVERRIDE_MEDIA_ACTIONS = new Set([
+  "mute",
+  "unmute",
+  "set_volume",
+  "volume_up",
+  "volume_down",
+]);
+
+/**
+ * Compute temporary ducked volume (0..1 scale).
+ * Returns null if current volume is already at or below DUCK_TARGET_VOLUME
+ * (never lower further or mute).
+ */
+export function computeDuckedVolume(currentVolume, targetVolume = DUCK_TARGET_VOLUME) {
+  const cur = Number(currentVolume);
+  if (!Number.isFinite(cur) || cur <= targetVolume) return null;
+  return Math.max(DUCK_MIN_VOLUME, Math.min(cur, targetVolume));
+}
+
+/**
+ * Tracks pre-duck volume per tab for one wake session and guards restores
+ * against overwriting user-requested mute/volume changes.
+ */
+export class MediaDuckTracker {
+  constructor() {
+    this._tabs = new Map();
+  }
+
+  get size() {
+    return this._tabs.size;
+  }
+
+  has(tabId) {
+    return this._tabs.has(tabId);
+  }
+
+  recordDuck(tabId, { savedVolumePct, savedMuted = false, method = "html5" } = {}) {
+    if (typeof tabId !== "number" || this._tabs.has(tabId)) return false;
+    const pct = Number(savedVolumePct);
+    if (!Number.isFinite(pct) || pct <= 0) return false;
+    this._tabs.set(tabId, {
+      savedVolumePct: Math.max(0, Math.min(100, Math.round(pct))),
+      savedMuted: Boolean(savedMuted),
+      method: String(method || "html5"),
+      userOverridden: false,
+      duckedAt: Date.now(),
+    });
+    return true;
+  }
+
+  markUserOverride(tabId) {
+    const entry = this._tabs.get(tabId);
+    if (!entry) return false;
+    entry.userOverridden = true;
+    return true;
+  }
+
+  getPreDuckVolumePct(tabId) {
+    const entry = this._tabs.get(tabId);
+    if (!entry || entry.userOverridden) return null;
+    return entry.savedVolumePct;
+  }
+
+  getRestorableEntries() {
+    const out = [];
+    for (const [tabId, entry] of this._tabs.entries()) {
+      if (!entry.userOverridden) {
+        out.push({
+          tabId,
+          savedVolumePct: entry.savedVolumePct,
+          savedMuted: entry.savedMuted,
+          method: entry.method,
+        });
+      }
+    }
+    return out;
+  }
+
+  clearTab(tabId) {
+    return this._tabs.delete(tabId);
+  }
+
+  clearAll() {
+    this._tabs.clear();
+  }
+}

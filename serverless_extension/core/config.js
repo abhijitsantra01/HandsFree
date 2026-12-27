@@ -4,6 +4,7 @@
  */
 
 export const ALLOWED_VOICE_LOCK_STRICTNESS = Object.freeze(["relaxed", "balanced", "strict"]);
+export const ALLOWED_MIC_SENSITIVITY = Object.freeze(["standard", "high", "max"]);
 export const ALLOWED_THEMES = Object.freeze(["dark", "light"]);
 
 export const DEFAULT_CONFIG = Object.freeze({
@@ -21,6 +22,8 @@ export const DEFAULT_CONFIG = Object.freeze({
   theme: "dark",
   voiceLockEnabled: false,
   voiceLockStrictness: "balanced",
+  micSensitivity: "standard",
+  autoDuckMedia: true,
   voiceProfile: null,
   workerPrimaryModel: "gemini-3.5-flash-lite",
   workerFallbackModel: "gemini-3.1-flash-lite",
@@ -28,6 +31,11 @@ export const DEFAULT_CONFIG = Object.freeze({
   languageCode: "en-US",
   voiceName: "",
 });
+
+export function normalizeMicSensitivity(value) {
+  const s = String(value || "").toLowerCase();
+  return ALLOWED_MIC_SENSITIVITY.includes(s) ? s : DEFAULT_CONFIG.micSensitivity;
+}
 
 export function normalizeTheme(value) {
   return String(value || "").toLowerCase() === "light" ? "light" : "dark";
@@ -59,6 +67,8 @@ export async function getConfig() {
   merged.theme = normalizeTheme(merged.theme);
   merged.voiceLockEnabled = Boolean(merged.voiceLockEnabled);
   merged.voiceLockStrictness = normalizeVoiceLockStrictness(merged.voiceLockStrictness);
+  merged.micSensitivity = normalizeMicSensitivity(merged.micSensitivity);
+  merged.autoDuckMedia = merged.autoDuckMedia !== false;
   merged.voiceProfile =
     merged.voiceProfile && typeof merged.voiceProfile === "object" ? merged.voiceProfile : null;
   return merged;
@@ -70,9 +80,13 @@ export async function saveConfig(patch = {}) {
     if (Object.prototype.hasOwnProperty.call(patch, key)) {
       if (key === "voiceLockStrictness") {
         next[key] = normalizeVoiceLockStrictness(patch[key]);
+      } else if (key === "micSensitivity") {
+        next[key] = normalizeMicSensitivity(patch[key]);
       } else if (key === "theme") {
         next[key] = normalizeTheme(patch[key]);
       } else if (key === "voiceLockEnabled") {
+        next[key] = Boolean(patch[key]);
+      } else if (key === "autoDuckMedia") {
         next[key] = Boolean(patch[key]);
       } else {
         next[key] = patch[key];
