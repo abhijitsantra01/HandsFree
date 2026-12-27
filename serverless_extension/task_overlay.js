@@ -505,6 +505,143 @@
     .sd-reply-pill[data-theme="light"] .sd-rp-header {
       color: #b45309;
     }
+
+    .sd-goal-pill {
+      position: fixed;
+      bottom: 18px;
+      left: 18px;
+      max-width: min(440px, calc(100vw - 36px));
+      padding: 13px 16px;
+      border-radius: 12px;
+      background: rgba(31, 31, 34, 0.96);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.42);
+      color: #f2f2f3;
+      font-family: "Helvetica Neue", Arial, sans-serif;
+      font-size: 14.5px;
+      line-height: 1.45;
+      pointer-events: auto;
+      z-index: 2147483647;
+    }
+
+    .sd-goal-pill[data-theme="light"] {
+      background: rgba(248, 244, 236, 0.97);
+      border-color: rgba(39, 34, 28, 0.16);
+      box-shadow: 0 10px 28px rgba(39, 34, 28, 0.18);
+      color: #211e1a;
+    }
+
+    .sd-gp-top {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 6px;
+      font-size: 12.5px;
+    }
+
+    .sd-gp-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #22c55e;
+      flex-shrink: 0;
+    }
+
+    .sd-gp-dot.running {
+      animation: sd-orb-breathe 1.6s ease-in-out infinite;
+    }
+
+    .sd-gp-dot.paused {
+      background: #f59e0b;
+    }
+
+    .sd-gp-dot.stopped,
+    .sd-gp-dot.failed {
+      background: #ef4444;
+    }
+
+    .sd-gp-step {
+      font-family: "Cascadia Mono", ui-monospace, Consolas, monospace;
+      color: #b4b4bc;
+    }
+
+    .sd-goal-pill[data-theme="light"] .sd-gp-step {
+      color: #575148;
+    }
+
+    .sd-gp-model {
+      margin-left: auto;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.08);
+      color: #d4d4d8;
+      font-size: 11px;
+      font-weight: 500;
+    }
+
+    .sd-goal-pill[data-theme="light"] .sd-gp-model {
+      background: rgba(39, 34, 28, 0.08);
+      color: #35302a;
+    }
+
+    .sd-gp-msg {
+      margin: 0;
+      font-size: 14.5px;
+      white-space: normal;
+      overflow-wrap: anywhere;
+    }
+
+    .sd-gp-actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      margin-top: 10px;
+    }
+
+    .sd-gp-btn {
+      padding: 6px 12px;
+      border-radius: 8px;
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      background: #28282c;
+      color: #f2f2f3;
+      font-size: 13.5px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+
+    .sd-gp-btn:hover {
+      background: #323237;
+    }
+
+    .sd-gp-btn.primary {
+      background: #f2f2f3;
+      border-color: #f2f2f3;
+      color: #1f1f22;
+    }
+
+    .sd-gp-btn.danger {
+      color: #fca5a5;
+      border-color: rgba(239, 68, 68, 0.35);
+      margin-left: auto;
+    }
+
+    .sd-goal-pill[data-theme="light"] .sd-gp-btn {
+      background: #fffdf8;
+      border-color: rgba(39, 34, 28, 0.18);
+      color: #211e1a;
+    }
+
+    .sd-goal-pill[data-theme="light"] .sd-gp-btn.primary {
+      background: #211e1a;
+      border-color: #211e1a;
+      color: #f8f4ec;
+    }
+
+    .sd-goal-pill[data-theme="light"] .sd-gp-btn.danger {
+      color: #b91c1c;
+      border-color: rgba(220, 38, 38, 0.3);
+    }
   `;
 
   const staleHost = document.getElementById(HOST_ID);
@@ -1079,6 +1216,123 @@
     replyPillEl.replaceChildren(...children);
   }
 
+  let goalPillEl = null;
+
+  function hideGoalPill() {
+    if (goalPillEl) {
+      goalPillEl.remove();
+      goalPillEl = null;
+    }
+  }
+
+  function showGoalPill(state = {}) {
+    if (!state || !state.status || state.status === "idle") {
+      hideGoalPill();
+      return;
+    }
+    ensureHost();
+    if (!goalPillEl) {
+      goalPillEl = document.createElement("div");
+      goalPillEl.className = "sd-goal-pill";
+      goalPillEl.setAttribute("data-skydive-ignore", "true");
+      root.appendChild(goalPillEl);
+    }
+    goalPillEl.setAttribute("data-theme", state.theme === "light" ? "light" : "dark");
+
+    const top = document.createElement("div");
+    top.className = "sd-gp-top";
+
+    const dot = document.createElement("span");
+    const isPaused = String(state.status).startsWith("paused_");
+    dot.className = `sd-gp-dot ${isPaused ? "paused" : state.status}`;
+    top.appendChild(dot);
+
+    const step = document.createElement("span");
+    step.className = "sd-gp-step";
+    step.textContent =
+      state.status === "completed"
+        ? "Done"
+        : state.status === "stopped"
+          ? "Stopped"
+          : state.status === "failed"
+            ? "Failed"
+            : `Step ${state.step || 1} / ${state.maxSteps || 18}`;
+    top.appendChild(step);
+
+    if (state.modelLabel) {
+      const chip = document.createElement("span");
+      chip.className = "sd-gp-model";
+      chip.textContent = String(state.modelLabel);
+      top.appendChild(chip);
+    }
+
+    const msg = document.createElement("p");
+    msg.className = "sd-gp-msg";
+    msg.textContent = String(
+      state.checkpoint?.question || state.checkpoint?.message || state.statusLine || state.goal || ""
+    );
+
+    const actions = document.createElement("div");
+    actions.className = "sd-gp-actions";
+
+    if (state.status === "paused_choice" && Array.isArray(state.checkpoint?.options)) {
+      for (const opt of state.checkpoint.options.slice(0, 6)) {
+        const normOpt = String(opt || "").trim().toLowerCase();
+        // Never duplicate the hardcoded red Stop button or send RESUME("Stop")
+        if (!normOpt || normOpt === "stop" || normOpt === "cancel") continue;
+        const optBtn = document.createElement("button");
+        optBtn.className = "sd-gp-btn";
+        optBtn.type = "button";
+        optBtn.textContent = String(opt);
+        optBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          chrome.runtime
+            .sendMessage({ type: "RESUME_GOAL_TASK", userReply: String(opt) })
+            .catch(() => {});
+        });
+        actions.appendChild(optBtn);
+      }
+    }
+
+    if (state.status === "paused_user_action") {
+      const contBtn = document.createElement("button");
+      contBtn.className = "sd-gp-btn primary";
+      contBtn.type = "button";
+      contBtn.textContent = "Continue";
+      contBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        chrome.runtime
+          .sendMessage({ type: "RESUME_GOAL_TASK", userReply: "Completed by user, continuing." })
+          .catch(() => {});
+      });
+      actions.appendChild(contBtn);
+    }
+
+    if (state.status === "running" || isPaused) {
+      const stopBtn = document.createElement("button");
+      stopBtn.className = "sd-gp-btn danger";
+      stopBtn.type = "button";
+      stopBtn.textContent = "Stop";
+      stopBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        chrome.runtime.sendMessage({ type: "STOP_GOAL_TASK" }).catch(() => {});
+      });
+      actions.appendChild(stopBtn);
+    } else {
+      const closeBtn = document.createElement("button");
+      closeBtn.className = "sd-gp-btn";
+      closeBtn.type = "button";
+      closeBtn.textContent = "Close";
+      closeBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        hideGoalPill();
+      });
+      actions.appendChild(closeBtn);
+    }
+
+    goalPillEl.replaceChildren(top, msg, actions);
+  }
+
   globalThis.SkyDiveOverlay = Object.freeze({
     show,
     hide,
@@ -1087,6 +1341,8 @@
     hideResultCard,
     showReplyPill,
     hideReplyPill,
+    showGoalPill,
+    hideGoalPill,
     insertTextIntoActiveElement,
   });
 

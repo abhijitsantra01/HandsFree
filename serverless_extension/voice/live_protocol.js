@@ -82,6 +82,16 @@ export const OPEN_TABS_DIRECTIVE =
   "Only set force_new: true if the user explicitly says 'new tab', 'another tab', or 'duplicate'. " +
   "If a tab was closed, it is removed from OPEN_TABS; never switch to a closed tab.";
 
+export const GOAL_ROUTING_DIRECTIVE =
+  "Keep single-step actions (play/pause/mute/volume, next/prev reel, scroll, like, click, dismiss banner, switch/open/close tab, single search, quick Q&A) strictly on direct fast tools — NEVER delegate them to goal_action. " +
+  "ONLY use delegate_complex_task with goal_action: 'start' for genuine multi-step/multi-page goals (e.g., booking train/flight/movie tickets, filling multi-page forms, comparing & adding items to cart). " +
+  "If ACTIVE_GOAL is present: map 'stop'/'cancel' to goal_action: 'stop'; map 'continue'/'done'/choice answers to goal_action: 'resume' with user_reply.";
+
+export const OVERLAY_DISMISS_DIRECTIVE =
+  "When the user asks to close or dismiss a banner, popup, cookie prompt, login modal, or overlay, " +
+  "call click_element(dismiss_overlay=true) (or click the top [OVERLAY] close/reject button directly). " +
+  "Never send Escape blindly when no popup is present.";
+
 export const SEARCH_INTENT_GUARD_DIRECTIVE =
   "NEVER search online, look up topics, or open a search engine tab from background noise, coughs, single words, mumbling, or unclear audio fragments. " +
   "ONLY perform an online search when the user speaks a clear, genuine question or explicit search request — such as 'What is...', 'How to...', 'Can you tell me...', 'Who is...', 'Explain...', 'Search for...', or 'Look up...'. " +
@@ -214,15 +224,63 @@ export function evaluateSearchIntent(
   };
 }
 
+/**
+ * Deterministic client-side guard for autonomous multi-step goal handoff.
+ *  - goal_action='start': requires verified user speech and >= 3 meaningful words.
+ *  - goal_action='stop': always allowed (emergency brake).
+ *  - goal_action='resume': allowed on short 1-word replies when speech is verified.
+ */
+export function evaluateGoalStartIntent(
+  transcript,
+  toolName,
+  args = {},
+  { hasVerifiedUserSpeechInTurn = true } = {}
+) {
+  if (String(toolName || "").toLowerCase() !== "delegate_complex_task") {
+    return { allowed: true, reason: "not_goal_call" };
+  }
+  const goalAction = String(args?.goal_action || "").trim().toLowerCase();
+  if (!goalAction || goalAction === "status" || goalAction === "stop") {
+    return { allowed: true, reason: goalAction || "legacy_worker" };
+  }
+  if (!hasVerifiedUserSpeechInTurn) {
+    return { allowed: false, reason: "no_genuine_goal_intent" };
+  }
+  if (goalAction === "resume") {
+    return { allowed: true, reason: "resume_allowed" };
+  }
+  if (goalAction === "start") {
+    const clean = String(transcript || "")
+      .replace(/[\u200B-\u200D\uFEFF]/g, "")
+      .replace(/[^\p{L}\p{N}\s']/gu, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    const meaningful = clean
+      ? clean.split(" ").filter((w) => w.length > 0 && !SEARCH_FILLER_WORDS.has(w.toLowerCase()))
+      : [];
+    if (meaningful.length < 3) {
+      return { allowed: false, reason: "no_genuine_goal_intent" };
+    }
+    return { allowed: true, reason: "genuine_goal_start" };
+  }
+  return { allowed: true, reason: "unknown_goal_action" };
+}
+
 export function buildSystemInstruction({
   graphSummary = "",
   activeSkillsHint = "",
   openTabsSnapshot = "",
+  activeGoalSummary = "",
   asyncReasoning = false,
   responseMode = "quiet",
   voiceResponseEnabled = true,
 } = {}) {
-  const parts = [SYSTEM_INSTRUCTION, SEARCH_INTENT_GUARD_DIRECTIVE];
+  const parts = [
+    SYSTEM_INSTRUCTION,
+    SEARCH_INTENT_GUARD_DIRECTIVE,
+    OVERLAY_DISMISS_DIRECTIVE,
+    GOAL_ROUTING_DIRECTIVE,
+  ];
   if (responseMode === "quiet") {
     parts.push(QUIET_MODE_GUARD);
   }
@@ -240,6 +298,9 @@ export function buildSystemInstruction({
   }
   if (openTabsSnapshot) {
     parts.push(`${OPEN_TABS_DIRECTIVE}\n${openTabsSnapshot}`);
+  }
+  if (activeGoalSummary) {
+    parts.push(activeGoalSummary);
   }
   return parts.join(" ");
 }

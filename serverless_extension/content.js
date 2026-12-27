@@ -231,6 +231,19 @@
       return false;
     }
 
+    if (message?.type === "SKYDIVE_GOAL_PILL") {
+      const overlay = globalThis.SkyDiveOverlay;
+      if (overlay) {
+        if (message.hide === true) {
+          overlay.hideGoalPill?.();
+        } else {
+          overlay.showGoalPill?.(message.payload || {});
+        }
+      }
+      sendResponse({ ok: true });
+      return false;
+    }
+
     if (message?.type === "SKYDIVE_INSERT_TEXT") {
       const overlay = globalThis.SkyDiveOverlay;
       const inserted = Boolean(

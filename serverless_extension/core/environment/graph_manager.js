@@ -13,6 +13,7 @@ import {
 const MAX_TABS_SUMMARY = 50;
 const MAX_SUMMARY_HEADINGS = 10;
 const MAX_SUMMARY_ACTIONS = 20;
+const MAX_CALENDAR_SUMMARY_ACTIONS = 32;
 const MAX_FIND_MATCHES = 5;
 const WINDOW_ID_NONE = -1;
 const TEXT_INPUT_ROLES = new Set(["textbox", "searchbox", "combobox", "input"]);
@@ -312,15 +313,58 @@ export class GraphManager {
     if (!page) return null;
 
     const allElements = Object.values(page.elements || {});
+    const hasCalendarPopover = allElements.some(
+      (el) => el.visible && (el.popover_role === "calendar_day" || el.popover_role === "popover_action")
+    );
+    const actionCap = hasCalendarPopover ? MAX_CALENDAR_SUMMARY_ACTIONS : MAX_SUMMARY_ACTIONS;
+    const rankPriority = (el) => {
+      if (el.in_dropdown) return 100;
+      if (el.popover_role === "popover_action") return 90;
+      if (el.in_overlay && el.popover_role !== "calendar_day") return 80;
+      if (el.popover_role === "calendar_day") {
+        if (el.selected) return 75;
+        if (el.price_tier === "cheap") return 70;
+        return 60;
+      }
+      return 0;
+    };
     const topActions = allElements
       .filter((el) => el.visible && el.enabled)
-      .slice(0, MAX_SUMMARY_ACTIONS)
-      .map((el) => ({
-        uid: el.uid,
-        role: el.role,
-        name: el.name,
-        sensitive: el.sensitive,
-      }));
+      .sort((a, b) => rankPriority(b) - rankPriority(a))
+      .slice(0, actionCap)
+      .map((el) => {
+        let label = el.name;
+        if (el.in_dropdown) {
+          label = `[DROPDOWN] ${el.name || "Option"}`;
+        } else if (el.popover_role === "popover_action") {
+          label = `[POPOVER ACTION] ${el.name || "Action"}`;
+        } else if (el.popover_role === "calendar_day") {
+          label = `[DATE] ${el.name}`;
+          if (el.price_tier === "cheap") label += " [CHEAP/GREEN]";
+          else if (el.price_tier === "mid") label += " [MID/ORANGE]";
+          else if (el.price_tier === "high") label += " [HIGH/RED]";
+        } else if (el.in_overlay) {
+          label = `[OVERLAY] ${el.name || "Control"}`;
+        }
+        if (!el.sensitive && el.value) {
+          label = `${label} [value="${String(el.value).slice(0, 40)}"]`;
+        }
+        if (el.selected) {
+          label = `${label} [SELECTED]`;
+        }
+        return {
+          uid: el.uid,
+          role: el.role,
+          name: label,
+          value: !el.sensitive && el.value ? String(el.value).slice(0, 60) : undefined,
+          selected: el.selected || undefined,
+          popover_role: el.popover_role || undefined,
+          price_tier: el.price_tier || undefined,
+          sensitive: el.sensitive,
+          in_overlay: Boolean(el.in_overlay),
+          in_dropdown: Boolean(el.in_dropdown),
+        };
+      });
 
     const contentItems = this.listPageItems({
       kind: "all",
@@ -364,6 +408,14 @@ export class GraphManager {
         ? this.skillRegistry.formatCompactHints(tabUrl)
         : [];
 
+    const focusedEl = page.focused_element ? { ...page.focused_element } : null;
+    const focusedField =
+      focusedEl &&
+      (TEXT_INPUT_ROLES.has(String(focusedEl.role || "").toLowerCase()) ||
+        ["input", "select", "textarea"].includes(String(focusedEl.tag || "").toLowerCase()))
+        ? `${focusedEl.name || focusedEl.tag}="${String(focusedEl.value || "").slice(0, 40)}"`
+        : null;
+
     return {
       tab_id: page.tab_id,
       url: page.url,
@@ -371,7 +423,9 @@ export class GraphManager {
       domain: extractDomain(page.url),
       nav_gen: page.nav_gen,
       canvas_heavy: page.canvas_heavy,
-      focused_element: page.focused_element ? { ...page.focused_element } : null,
+      focused_element: focusedEl,
+      focused_field: focusedField,
+      has_calendar_popover: hasCalendarPopover,
       headings: page.headings.slice(0, MAX_SUMMARY_HEADINGS),
       search_and_inputs: searchAndInputs,
       top_actions: topActions,

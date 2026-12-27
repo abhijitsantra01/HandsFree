@@ -883,3 +883,122 @@ export class WakeStandbyGate {
     return { action: "idle", bufferedFrames: [], result: null, verifyFrameCount: 0, onsetStarted: false, energy: wakeEvt.energy, lockActive: false };
   }
 }
+
+export const CONTINUOUS_NOISE_SLEEP_MS = 60_000;
+export const NOISE_SLEEP_DEFER_MS = 3_000;
+
+const FILLER_TRANSCRIPT_WORDS = new Set([
+  "uh", "um", "umm", "uhh", "hmm", "hm", "hmmm", "ah", "ahh", "eh", "oh",
+  "okay", "ok", "k", "yes", "yeah", "yep", "no", "nope", "nah",
+  "hey", "hi", "hello", "yo", "wait", "stop", "like", "well", "so",
+  "erm", "er", "huh", "mhm", "mm", "the", "a", "an",
+]);
+
+export function countMeaningfulWords(text) {
+  const tokens = String(text || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9'\s]+/g, " ")
+    .split(/\s+/)
+    .filter(Boolean);
+  let count = 0;
+  for (const tok of tokens) {
+    if (tok.length <= 1 && tok !== "i") continue;
+    if (FILLER_TRANSCRIPT_WORDS.has(tok)) continue;
+    count += 1;
+  }
+  return count;
+}
+
+export function isMeaningfulUserTranscript(text, minWords = 2) {
+  return countMeaningfulWords(text) >= Math.max(1, Number(minWords) || 2);
+}
+
+/**
+ * Watchdog that returns LISTENING -> SLEEPING after 60s of continuous noise
+ * or inactivity without any productive command (unblocked tool call, >=2-word
+ * genuine user turn, or user confirmation click).
+ * Never resets on raw VAD spikes, blocked noise tool calls, or filler audio.
+ */
+export class ContinuousNoiseWatchdog {
+  constructor({
+    timeoutMs = CONTINUOUS_NOISE_SLEEP_MS,
+    deferMs = NOISE_SLEEP_DEFER_MS,
+    timeFn = null,
+  } = {}) {
+    this.timeoutMs = Math.max(1000, Number(timeoutMs) || CONTINUOUS_NOISE_SLEEP_MS);
+    this.deferMs = Math.max(250, Number(deferMs) || NOISE_SLEEP_DEFER_MS);
+    this._timeFn = timeFn || (() => Date.now());
+    this.reset();
+  }
+
+  start(now = null) {
+    const current = now !== null ? now : this._timeFn();
+    this.active = true;
+    this.lastProductiveActivityAt = current;
+    this.noiseActivityDetectedSinceLastProductive = false;
+    this.deferredUntil = 0;
+  }
+
+  recordProductiveActivity(now = null) {
+    const current = now !== null ? now : this._timeFn();
+    if (!this.active) {
+      this.start(current);
+      return;
+    }
+    this.lastProductiveActivityAt = current;
+    this.noiseActivityDetectedSinceLastProductive = false;
+    this.deferredUntil = 0;
+  }
+
+  recordNoiseActivity() {
+    if (!this.active) return false;
+    this.noiseActivityDetectedSinceLastProductive = true;
+    return true;
+  }
+
+  evaluate(now = null, { isBusy = false } = {}) {
+    if (!this.active) {
+      return { action: "inactive", remainingMs: 0, elapsedMs: 0, noiseDetected: false };
+    }
+    const current = now !== null ? now : this._timeFn();
+    const elapsedMs = Math.max(0, current - this.lastProductiveActivityAt);
+    if (this.deferredUntil > current) {
+      return {
+        action: "defer",
+        remainingMs: this.deferredUntil - current,
+        elapsedMs,
+        noiseDetected: this.noiseActivityDetectedSinceLastProductive,
+      };
+    }
+    if (elapsedMs < this.timeoutMs) {
+      return {
+        action: "wait",
+        remainingMs: this.timeoutMs - elapsedMs,
+        elapsedMs,
+        noiseDetected: this.noiseActivityDetectedSinceLastProductive,
+      };
+    }
+    if (isBusy) {
+      this.deferredUntil = current + this.deferMs;
+      return {
+        action: "defer",
+        remainingMs: this.deferMs,
+        elapsedMs,
+        noiseDetected: this.noiseActivityDetectedSinceLastProductive,
+      };
+    }
+    return {
+      action: "sleep",
+      remainingMs: 0,
+      elapsedMs,
+      noiseDetected: this.noiseActivityDetectedSinceLastProductive,
+    };
+  }
+
+  reset() {
+    this.active = false;
+    this.lastProductiveActivityAt = 0;
+    this.noiseActivityDetectedSinceLastProductive = false;
+    this.deferredUntil = 0;
+  }
+}

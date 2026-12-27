@@ -19,16 +19,20 @@ import {
   verifyUtterance,
 } from "../voice/speaker_verifier.js";
 import {
+  CONTINUOUS_NOISE_SLEEP_MS,
+  ContinuousNoiseWatchdog,
   DEFAULT_WAKE_TRAILING_SILENCE_FRAMES,
   DEFAULT_WAKE_VERIFY_HOLD_MS,
   DEFAULT_WAKE_VERIFY_MAX_WAIT_MS,
   FRAME_SAMPLES,
   OPEN_VAD_WAKE_FLOORS,
+  NOISE_SLEEP_DEFER_MS,
   PreLlmVoiceLockGate,
   VadGate,
   WakeStandbyGate,
   applySensitivityGainToInt16,
   getSensitivityGain,
+  isMeaningfulUserTranscript,
   prepareWakeFlushFrames,
 } from "../voice/vad_gate.js";
 import {
@@ -46,6 +50,7 @@ import {
 } from "../core/workspace_tools.js";
 import {
   OPEN_TABS_DIRECTIVE,
+  OVERLAY_DISMISS_DIRECTIVE,
   QUIET_MODE_GUARD,
   SEARCH_INTENT_GUARD_DIRECTIVE,
   VOICE_REPLIES_OFF_GUARD,
@@ -1688,16 +1693,18 @@ test("Mic Sensitivity presets (standard/high/max), adaptive noise floor, soft-cl
 test("Double-talk resilient Voice Lock, playback-baseline wake, auto-duck guards, and autoDuckMedia config", async () => {
   // 1. autoDuckMedia default config & pure ducking helpers
   assert.equal(DEFAULT_CONFIG.autoDuckMedia, true);
-  assert.equal(computeDuckedVolume(0.8), DUCK_TARGET_VOLUME);
-  assert.equal(computeDuckedVolume(0.18), null, "Must NOT lower further when already at 18%");
-  assert.equal(computeDuckedVolume(0.1), null, "Must NOT lower further when below 18%");
+  assert.equal(DUCK_TARGET_VOLUME, 0.35);
+  assert.equal(Math.round(Math.max(DUCK_MIN_VOLUME, DUCK_TARGET_VOLUME) * 100), 35);
+  assert.equal(computeDuckedVolume(0.8), 0.35);
+  assert.equal(computeDuckedVolume(0.35), null, "Must NOT lower further when already at 35%");
+  assert.equal(computeDuckedVolume(0.25), null, "Must NOT lower further or raise when below 35%");
   assert.ok(DUCK_TARGET_VOLUME >= DUCK_MIN_VOLUME);
   assert.ok(DUCK_MIN_VOLUME === 0.15);
 
   // MediaDuckTracker restore guard & pre-duck volume lookup
   const tracker = new MediaDuckTracker();
   assert.equal(tracker.recordDuck(10, { savedVolumePct: 85, savedMuted: false, method: "youtube_player_api" }), true);
-  assert.equal(tracker.recordDuck(10, { savedVolumePct: 18, savedMuted: false }), false, "Do not overwrite original pre-duck volume");
+  assert.equal(tracker.recordDuck(10, { savedVolumePct: 35, savedMuted: false }), false, "Do not overwrite original pre-duck volume");
   assert.equal(tracker.recordDuck(20, { savedVolumePct: 70, savedMuted: false, method: "html5" }), true);
   assert.equal(tracker.getPreDuckVolumePct(10), 85, "volume_up/down must read pre-duck 85% while ducked");
   assert.equal(tracker.getRestorableEntries().length, 2);
@@ -1799,6 +1806,74 @@ test("Double-talk resilient Voice Lock, playback-baseline wake, auto-duck guards
   assert.ok(setupHtml.includes("Auto-Duck Media While Listening"));
   assert.ok(setupJs.includes("persistVoiceSettings({ autoDuckMedia:"));
   assert.ok(setupJs.includes("changes.autoDuckMedia"));
+});
+
+test("Continuous-noise 60s auto-sleep watchdog resets only on productive activity and defers when busy", async () => {
+  assert.equal(CONTINUOUS_NOISE_SLEEP_MS, 60_000);
+  assert.equal(NOISE_SLEEP_DEFER_MS, 3_000);
+
+  // 1. Meaningful user transcript gate (>= 2 non-filler words)
+  assert.equal(isMeaningfulUserTranscript(""), false);
+  assert.equal(isMeaningfulUserTranscript("uh"), false);
+  assert.equal(isMeaningfulUserTranscript("um hmm okay"), false);
+  assert.equal(isMeaningfulUserTranscript("hello"), false);
+  assert.equal(isMeaningfulUserTranscript("yes please"), false);
+  assert.equal(isMeaningfulUserTranscript("open youtube"), true);
+  assert.equal(isMeaningfulUserTranscript("pause the video"), true);
+  assert.equal(isMeaningfulUserTranscript("close this tab"), true);
+
+  // 2. Sustained noise without productive command triggers sleep at 60s
+  let now = 10_000;
+  const wd = new ContinuousNoiseWatchdog({ timeFn: () => now });
+  assert.equal(wd.evaluate().action, "inactive");
+  wd.start(now);
+  now += 25_000;
+  wd.recordNoiseActivity();
+  assert.equal(wd.noiseActivityDetectedSinceLastProductive, true);
+  let verdict = wd.evaluate(now, { isBusy: false });
+  assert.equal(verdict.action, "wait");
+  assert.equal(verdict.remainingMs, 35_000);
+
+  now += 35_000; // 60_000 ms elapsed since start despite continuous noise
+  verdict = wd.evaluate(now, { isBusy: false });
+  assert.equal(verdict.action, "sleep");
+  assert.equal(verdict.noiseDetected, true);
+
+  // 3. Productive activity (unblocked tool / >=2-word command / Allow-Cancel) resets the 60s window
+  wd.recordProductiveActivity(now);
+  assert.equal(wd.noiseActivityDetectedSinceLastProductive, false);
+  now += 59_000;
+  assert.equal(wd.evaluate(now, { isBusy: false }).action, "wait");
+  now += 1_000;
+
+  // 4. Busy (in-flight tool / active audio playback) defers sleep by 3s instead of cutting off
+  verdict = wd.evaluate(now, { isBusy: true });
+  assert.equal(verdict.action, "defer");
+  assert.equal(verdict.remainingMs, 3_000);
+  now += 1_500;
+  assert.equal(wd.evaluate(now, { isBusy: false }).action, "defer");
+  now += 1_500;
+  assert.equal(wd.evaluate(now, { isBusy: false }).action, "sleep");
+
+  // 5. reset() clears all state
+  wd.reset();
+  assert.equal(wd.evaluate(now).action, "inactive");
+
+  // 6. Wiring checks in offscreen.js and background.js
+  const offscreenSrc = await readFile(path.join(EXT_ROOT, "offscreen.js"), "utf8");
+  const bgSrc = await readFile(path.join(EXT_ROOT, "background.js"), "utf8");
+  assert.ok(offscreenSrc.includes('enterSleepMode("continuous_noise_timeout")'));
+  assert.ok(offscreenSrc.includes("[HandsFree NoiseSleep] Continuous noise / no valid command for 60s — entering sleep mode"));
+  assert.ok(offscreenSrc.includes("noiseWatchdog.recordNoiseActivity()"));
+  assert.ok(offscreenSrc.includes("isMeaningfulUserTranscript(turnUserTranscript)"));
+  assert.ok(offscreenSrc.includes("executedUnblockedTool = true"));
+  assert.ok(offscreenSrc.includes('message.type === "OFFSCREEN_PRODUCTIVE_ACTIVITY"'));
+  assert.ok(offscreenSrc.includes("stopNoiseSleepTimer()"));
+  assert.ok(offscreenSrc.includes("noiseWatchdog.reset()"));
+  assert.ok(offscreenSrc.includes("activeSources.size > 0"));
+  assert.ok(bgSrc.includes('type: "OFFSCREEN_PRODUCTIVE_ACTIVITY"'));
+  assert.ok(bgSrc.includes('reason: "resolve_confirmation"'));
+  assert.ok(bgSrc.includes('voiceState.state === "sleeping"') && bgSrc.includes("restoreDuckedTabs()"));
 });
 
 test("Live tab ledger, compact OPEN_TABS snapshot, smart existing-tab reuse, and noise switch guard", async () => {
@@ -2017,4 +2092,165 @@ test("2-Layer Genuine Search Intent Guard blocks noise/fragments and preserves r
   assert.ok(offscreenSrc.includes("turnUserTranscript"));
   assert.ok(offscreenSrc.includes("[HandsFree SearchGuard] Blocked non-genuine search:"));
   assert.ok(offscreenSrc.includes('reason: "no_genuine_search_intent"'));
+});
+
+test("Phase 1 Banner/Modal/Popup Closer: overlay detection, Shadow DOM, privacy-first ranking, Escape & ad-tab guards", async () => {
+  const vm = await import("node:vm");
+  const walkerSrc = await readFile(path.join(EXT_ROOT, "dom_walker.js"), "utf8");
+  const execSrc = await readFile(path.join(EXT_ROOT, "action_executor.js"), "utf8");
+  const bgSrc = await readFile(path.join(EXT_ROOT, "background.js"), "utf8");
+  const gmSrc = await readFile(path.join(EXT_ROOT, "core/environment/graph_manager.js"), "utf8");
+
+  // Minimal DOM mock supporting semantic modals, open Shadow DOM, and HandsFree ignore markers
+  const handsFreeHost = {
+    id: "skydive-chromatic-host",
+    isConnected: true,
+    tagName: "DIV",
+    hasAttribute: () => false,
+    getAttribute: () => null,
+    closest: (sel) => (String(sel).includes("skydive-chromatic-host") ? handsFreeHost : null),
+    getBoundingClientRect: () => ({ x: 1000, y: 650, left: 1000, top: 650, right: 1260, bottom: 700, width: 260, height: 50 }),
+    querySelectorAll: () => [],
+  };
+
+  const shadowCloseBtn = {
+    tagName: "BUTTON",
+    id: "",
+    className: "icon-x",
+    isConnected: true,
+    innerText: "",
+    textContent: "",
+    hasAttribute: () => false,
+    getAttribute: (k) => (k === "class" ? "icon-x" : null),
+    closest: () => null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    getBoundingClientRect: () => ({ x: 860, y: 158, left: 860, top: 158, right: 892, bottom: 190, width: 32, height: 32 }),
+  };
+
+  const cookieShadowRoot = {
+    querySelectorAll: (sel) => (String(sel).includes("button") ? [shadowCloseBtn] : []),
+  };
+
+  const modalRect = { x: 300, y: 150, left: 300, top: 150, right: 900, bottom: 450, width: 600, height: 300 };
+  const cookieModal = {
+    tagName: "DIV",
+    id: "onetrust-banner-sdk",
+    className: "cookie-banner",
+    isConnected: true,
+    innerText: "We use cookies to improve your experience.",
+    textContent: "We use cookies to improve your experience.",
+    shadowRoot: cookieShadowRoot,
+    hasAttribute: () => false,
+    getAttribute: (k) => (k === "role" ? "dialog" : k === "id" ? "onetrust-banner-sdk" : null),
+    matches: (sel) => String(sel).includes("dialog"),
+    closest: () => null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    getBoundingClientRect: () => modalRect,
+  };
+
+  const ctx = {
+    window: {
+      innerWidth: 1280,
+      innerHeight: 720,
+      location: { href: "https://example.com/" },
+      getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1", position: "fixed", zIndex: "9999", cursor: "pointer" }),
+    },
+    document: {
+      title: "Example",
+      body: { tagName: "BODY", cloneNode: () => ({ querySelectorAll: () => [], innerText: "" }) },
+      documentElement: { tagName: "HTML" },
+      activeElement: null,
+      querySelector: () => null,
+      querySelectorAll: (sel) => (String(sel).includes("dialog") ? [cookieModal, handsFreeHost] : []),
+      elementsFromPoint: () => [handsFreeHost, cookieModal],
+    },
+    globalThis: {},
+    URL,
+    Date,
+    Math,
+    Set,
+    Map,
+    Array,
+    Object,
+    String,
+    Number,
+    Boolean,
+    RegExp,
+    PointerEvent: class PointerEvent { constructor(t, o) { this.type = t; this.o = o; } },
+    MouseEvent: class MouseEvent { constructor(t, o) { this.type = t; this.o = o; } },
+    setTimeout,
+  };
+  ctx.globalThis = ctx;
+  ctx.getComputedStyle = ctx.window.getComputedStyle;
+  vm.runInNewContext(walkerSrc, ctx);
+  vm.runInNewContext(execSrc, ctx);
+
+  const walker = ctx.globalThis.SkyDiveDomWalker;
+  const exec = ctx.globalThis.SkyDiveActionExecutor;
+
+  // 1. HandsFree overlay strictly ignored; Shadow DOM modal detected & top-right icon inferred
+  assert.equal(walker.isHandsFreeOwnedNode(handsFreeHost), true);
+  assert.equal(walker.isHandsFreeOwnedNode(cookieModal), false);
+  const detected = walker.detectActiveOverlays();
+  assert.equal(detected.overlays.length, 1);
+  assert.equal(detected.overlays[0].el, cookieModal);
+  assert.equal(detected.overlays[0].kind, "cookie");
+  assert.equal(walker.inferOverlayCloseLabel(shadowCloseBtn, modalRect), "Close popup (×)");
+
+  const shadowControls = walker.queryOverlayInteractiveElements(cookieModal, modalRect);
+  assert.equal(shadowControls.length, 1);
+  assert.equal(shadowControls[0].inShadow, true);
+  assert.equal(shadowControls[0].label, "Close popup (×)");
+
+  // GraphManager prefixes [OVERLAY] controls cleanly
+  assert.ok(gmSrc.includes("[OVERLAY] "));
+  assert.ok(gmSrc.includes("rankPriority(b) - rankPriority(a)"));
+
+  // 2. Privacy-first candidate ranking
+  const rank = exec.rankOverlayDismissCandidates;
+  const cookieMix = [
+    { label: "Accept all" },
+    { label: "Reject all" },
+    { label: "Close" },
+  ];
+  assert.equal(rank(cookieMix, { kind: "cookie" })[0].label, "Close", "Close must outrank Reject and Accept");
+
+  const cookieNoClose = [{ label: "Accept all" }, { label: "Reject all" }];
+  assert.equal(rank(cookieNoClose, { kind: "cookie" })[0].label, "Reject all", "Reject all must outrank Accept all");
+
+  const cookieOnlyAccept = [{ label: "Accept all" }];
+  assert.equal(rank(cookieOnlyAccept, { kind: "cookie" })[0].label, "Accept all", "Accept allowed ONLY as last resort on cookie banners");
+
+  // Login walls, paywalls, and notification prompts must NEVER pick Accept / Allow / Continue
+  assert.equal(rank([{ label: "Continue" }, { label: "Accept" }], { kind: "login" }).length, 0);
+  assert.equal(rank([{ label: "Accept" }, { label: "Subscribe" }], { kind: "paywall" }).length, 0);
+  assert.equal(rank([{ label: "Allow" }, { label: "Accept" }], { kind: "notification" }).length, 0);
+  assert.equal(rank([{ label: "Not now" }, { label: "Allow" }], { kind: "notification" })[0].label, "Not now");
+
+  // 3. Conditional Escape guard: returns overlayPresent=false, needsEscape=false when no overlay exists
+  const origQsa = ctx.document.querySelectorAll;
+  const origEfp = ctx.document.elementsFromPoint;
+  ctx.document.querySelectorAll = () => [];
+  ctx.document.elementsFromPoint = () => [];
+  const noOverlayRes = await exec.dismissOverlay({});
+  assert.equal(noOverlayRes.data.overlayPresent, false);
+  assert.equal(noOverlayRes.data.needsEscape, false);
+  ctx.document.querySelectorAll = origQsa;
+  ctx.document.elementsFromPoint = origEfp;
+
+  // 4. Total tool count strictly 35; click_element carries dismiss_overlay; prompt directive present
+  const decls = buildFunctionDeclarations();
+  assert.equal(decls.length, 35);
+  const clickDecl = decls.find((d) => d.name === "click_element");
+  assert.ok(clickDecl?.parameters?.properties?.dismiss_overlay);
+  assert.ok(buildSystemInstruction({}).includes(OVERLAY_DISMISS_DIRECTIVE));
+
+  // 5. Ad-tab trap guard & Tier 2/3 escalation wiring in background.js
+  assert.ok(bgSrc.includes('params?.dismiss_overlay === true'));
+  assert.ok(bgSrc.includes("spawnedPopupTab: true"));
+  assert.ok(bgSrc.includes("openerTabId === tabId"));
+  assert.ok(bgSrc.includes("Accessibility.getFullAXTree"));
+  assert.ok(bgSrc.includes("DOM.getBoxModel"));
 });

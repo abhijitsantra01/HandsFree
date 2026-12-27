@@ -234,7 +234,7 @@ export async function runDeterministicFullscreen({
 // Auto-Ducking Media State Helpers (pure, unit-testable)
 // ---------------------------------------------------------------------------
 
-export const DUCK_TARGET_VOLUME = 0.18;
+export const DUCK_TARGET_VOLUME = 0.35;
 export const DUCK_MIN_VOLUME = 0.15;
 export const USER_OVERRIDE_MEDIA_ACTIONS = new Set([
   "mute",

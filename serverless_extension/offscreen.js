@@ -11,6 +11,8 @@ import {
 } from "./core/config.js";
 import { resolveModelChain, resolveModelConfig } from "./voice/model_catalog.js";
 import {
+  CONTINUOUS_NOISE_SLEEP_MS,
+  ContinuousNoiseWatchdog,
   DEFAULT_WAKE_TRAILING_SILENCE_FRAMES,
   DEFAULT_WAKE_VERIFY_HOLD_MS,
   DEFAULT_WAKE_VERIFY_MAX_WAIT_MS,
@@ -19,6 +21,7 @@ import {
   WakeStandbyGate,
   applySensitivityGainToInt16,
   getSensitivityGain,
+  isMeaningfulUserTranscript,
   prepareWakeFlushFrames,
 } from "./voice/vad_gate.js";
 import {
@@ -42,6 +45,7 @@ import {
   buildToolResponseMessage,
   buildVideoFrameMessage,
   bytesToBase64,
+  evaluateGoalStartIntent,
   evaluateSearchIntent,
   parsePcmRate,
   pcm16ToFloat32,
@@ -100,6 +104,8 @@ let turnMutatingCount = 0;
 let hasVerifiedUserSpeechInTurn = false;
 let turnUserTranscript = "";
 let activeOpenTabsSnapshot = "";
+let activeGoalSummary = "";
+let turnGoalStartCount = 0;
 const NOISE_GUARDED_TAB_TOOLS = new Set(["switch_tab", "create_new_tab", "close_tab"]);
 
 function appendTurnTranscript(chunk) {
@@ -113,6 +119,7 @@ function appendTurnTranscript(chunk) {
 function resetTurnLoopGuard() {
   turnActionCounts.clear();
   turnMutatingCount = 0;
+  turnGoalStartCount = 0;
 }
 
 async function fetchTabSnapshotWithTimeout(timeoutMs = 150) {
@@ -124,9 +131,13 @@ async function fetchTabSnapshotWithTimeout(timeoutMs = 150) {
         timerId = setTimeout(() => resolve(null), timeoutMs);
       }),
     ]);
-    return res && typeof res.openTabs === "string" ? res.openTabs : "";
+    return {
+      openTabs: res && typeof res.openTabs === "string" ? res.openTabs : "",
+      activeGoalSummary:
+        res && typeof res.activeGoalSummary === "string" ? res.activeGoalSummary : "",
+    };
   } catch {
-    return "";
+    return { openTabs: "", activeGoalSummary: "" };
   } finally {
     if (timerId !== null) clearTimeout(timerId);
   }
@@ -232,6 +243,7 @@ let speculativeEpoch = 0;
 let speculativeSetupReady = false;
 let speculativeCooldownUntil = 0;
 let sleepCheckTimer = null;
+let noiseSleepTimer = null;
 let keepaliveTimer = null;
 let reconnectTimer = null;
 let reconnectAttempts = 0;
@@ -243,6 +255,7 @@ let voiceProfile = null;
 let isIntentionalSleepClose = false;
 const voiceLockGate = new PreLlmVoiceLockGate();
 const vadGate = new VadGate();
+const noiseWatchdog = new ContinuousNoiseWatchdog({ timeoutMs: CONTINUOUS_NOISE_SLEEP_MS });
 const wakeStandbyGate = new WakeStandbyGate({
   vadGate,
   voiceLockGate,
@@ -481,6 +494,48 @@ function stopSleepTimer() {
   }
 }
 
+function stopNoiseSleepTimer() {
+  if (noiseSleepTimer !== null) {
+    clearTimeout(noiseSleepTimer);
+    noiseSleepTimer = null;
+  }
+}
+
+function scheduleNoiseSleepCheck(delayMs = CONTINUOUS_NOISE_SLEEP_MS) {
+  stopNoiseSleepTimer();
+  const waitMs = Math.max(250, Math.round(delayMs));
+  noiseSleepTimer = setTimeout(() => {
+    noiseSleepTimer = null;
+    if (sessionManager.state !== SessionState.LISTENING) {
+      return;
+    }
+    const isBusy =
+      pendingToolCalls > 0 ||
+      vadGate.isModelSpeaking ||
+      activeSources.size > 0;
+    const verdict = noiseWatchdog.evaluate(Date.now(), { isBusy });
+    if (verdict.action === "sleep") {
+      console.log(
+        `[HandsFree NoiseSleep] Continuous noise / no valid command for 60s — entering sleep mode`
+      );
+      enterSleepMode("continuous_noise_timeout");
+      return;
+    }
+    if (verdict.action === "defer" || verdict.action === "wait") {
+      scheduleNoiseSleepCheck(verdict.remainingMs);
+    }
+  }, waitMs);
+}
+
+function resetNoiseSleepWatchdog(reason = "productive") {
+  if (sessionManager.state !== SessionState.LISTENING) return;
+  noiseWatchdog.recordProductiveActivity();
+  scheduleNoiseSleepCheck(CONTINUOUS_NOISE_SLEEP_MS);
+  if (reason !== "start") {
+    console.log(`[HandsFree NoiseSleep ${ts()}] Watchdog reset (${reason}).`);
+  }
+}
+
 function startSleepTimer() {
   stopSleepTimer();
   sleepCheckTimer = setInterval(() => {
@@ -506,6 +561,8 @@ function enterSleepMode(reason = "enter_sleep") {
   isIntentionalSleepClose = true;
   clearReconnectTimer();
   stopSleepTimer();
+  stopNoiseSleepTimer();
+  noiseWatchdog.reset();
   startKeepalive();
   sessionEpoch = sessionManager.nextEpoch();
   setupComplete = false;
@@ -745,6 +802,8 @@ async function startMicCapture(epoch) {
           sessionManager.wake();
           sessionManager.onSetupComplete(currentModelConfig?.wireModel);
           startSleepTimer();
+          noiseWatchdog.start();
+          scheduleNoiseSleepCheck(CONTINUOUS_NOISE_SLEEP_MS);
           startKeepalive();
           flushWakeAudioQueue(socket);
           return;
@@ -819,6 +878,7 @@ async function startMicCapture(epoch) {
     }
     if (vadEvt.isSpeech || vadEvt.speechStarted) {
       sessionManager.touchActivity();
+      noiseWatchdog.recordNoiseActivity();
     }
     if (vadEvt.speechStarted && vadEvt.preRollFrames.length > 0) {
       for (const pre of vadEvt.preRollFrames) {
@@ -926,6 +986,7 @@ async function handleToolCalls(ws, epoch, functionCalls) {
 
   const responses = [];
   const pendingImages = [];
+  let executedUnblockedTool = false;
 
   try {
     for (const fc of functionCalls) {
@@ -972,8 +1033,48 @@ async function handleToolCalls(ws, epoch, functionCalls) {
         continue;
       }
 
-      // Per-turn loop guard: prevent repeated identical mutating calls (e.g., unlimited "next" clicks / duplicate tabs).
-      const isReadOnly = READ_ONLY_LOOP_EXEMPT_TOOLS.has(fcName);
+      // Phase 4: Goal handoff noise & runaway guards
+      const isGoalCall =
+        fcName === "delegate_complex_task" &&
+        typeof fcArgs.goal_action === "string" &&
+        fcArgs.goal_action.trim().length > 0;
+      const goalActionNorm = isGoalCall ? fcArgs.goal_action.trim().toLowerCase() : "";
+      if (isGoalCall) {
+        const goalCheck = evaluateGoalStartIntent(turnUserTranscript, fcName, fcArgs, {
+          hasVerifiedUserSpeechInTurn,
+        });
+        if (!goalCheck.allowed) {
+          console.warn(
+            `[HandsFree GoalGuard ${ts()}] Blocked ${fcName}(goal_action=${goalActionNorm}) transcript="${turnUserTranscript}"`
+          );
+          responses.push({
+            id: fc.id,
+            name: fcName,
+            response: { ok: false, blocked: true, reason: "no_genuine_goal_intent" },
+          });
+          continue;
+        }
+        if (goalActionNorm === "start" && turnGoalStartCount >= 1) {
+          responses.push({
+            id: fc.id,
+            name: fcName,
+            response: {
+              ok: false,
+              blocked: true,
+              stopRetrying: true,
+              reason: "goal_already_started_in_turn",
+            },
+          });
+          continue;
+        }
+        if (goalActionNorm === "start") {
+          turnGoalStartCount += 1;
+        }
+      }
+
+      // Per-turn loop guard: exempt read-only tools AND emergency goal_action='stop'.
+      const isReadOnly =
+        READ_ONLY_LOOP_EXEMPT_TOOLS.has(fcName) || (isGoalCall && goalActionNorm === "stop");
       if (!isReadOnly && !fcArgs.confirmation_id) {
         const sig = buildTurnActionSignature(fcName, fcArgs);
         const prevCount = turnActionCounts.get(sig) || 0;
@@ -1023,6 +1124,8 @@ async function handleToolCalls(ws, epoch, functionCalls) {
       if (epoch !== sessionEpoch || cancelledCallIds.has(callId)) {
         continue;
       }
+
+      executedUnblockedTool = true;
 
       if (
         fcName === "capture_viewport" &&
@@ -1075,6 +1178,9 @@ async function handleToolCalls(ws, epoch, functionCalls) {
   // Send toolResponse FIRST, then any captured viewport JPEG frame via realtimeInput.video.
   sendJson(ws, buildToolResponseMessage(responses));
   sessionManager.touchActivity();
+  if (executedUnblockedTool) {
+    resetNoiseSleepWatchdog("unblocked_tool");
+  }
   for (const img of pendingImages) {
     sessionManager.visionSentInSession = true;
     sendJson(ws, buildVideoFrameMessage(img.b64, img.mimeType));
@@ -1110,6 +1216,8 @@ async function handleServerMessage(ws, epoch, rawData) {
     ensureCaptureContextRunning();
     sessionManager.onSetupComplete(currentModelConfig?.wireModel);
     startSleepTimer();
+    noiseWatchdog.start();
+    scheduleNoiseSleepCheck(CONTINUOUS_NOISE_SLEEP_MS);
     startKeepalive();
     console.log(`[HandsFree SetupComplete ${ts()}] Connected on ${currentModelConfig?.wireModel}`);
     flushWakeAudioQueue(ws);
@@ -1220,6 +1328,9 @@ async function handleServerMessage(ws, epoch, rawData) {
             enqueuePcmAudio(ch.payload.data, ch.payload.mimeType);
           }
         }
+      }
+      if (isMeaningfulUserTranscript(turnUserTranscript)) {
+        resetNoiseSleepWatchdog("meaningful_turn");
       }
       resetTurnAudioGate();
       hasVerifiedUserSpeechInTurn = false;
@@ -1352,10 +1463,11 @@ async function connectGeminiLive({ isReconnect = false, overrideConfig = null, s
 
   if (epoch !== sessionEpoch) return;
 
-  const openTabsSnapshot =
-    (await fetchTabSnapshotWithTimeout(150)) || activeOpenTabsSnapshot || "";
+  const snapshotRes = await fetchTabSnapshotWithTimeout(150);
   if (epoch !== sessionEpoch) return;
+  const openTabsSnapshot = snapshotRes.openTabs || activeOpenTabsSnapshot || "";
   activeOpenTabsSnapshot = openTabsSnapshot;
+  activeGoalSummary = snapshotRes.activeGoalSummary || "";
 
   const wsUrl = buildLiveWsUrl(apiKey);
   const ws = new WebSocket(wsUrl);
@@ -1369,6 +1481,7 @@ async function connectGeminiLive({ isReconnect = false, overrideConfig = null, s
       graphSummary: activeContextSummary,
       activeSkillsHint,
       openTabsSnapshot,
+      activeGoalSummary,
       asyncReasoning: currentModelConfig.asyncReasoning,
       responseMode,
       voiceResponseEnabled,
@@ -1506,6 +1619,8 @@ function stopSession({ sleep = false } = {}) {
   reconnectAttempts = 0;
   stopKeepalive();
   stopSleepTimer();
+  stopNoiseSleepTimer();
+  noiseWatchdog.reset();
   sessionEpoch = sessionManager.nextEpoch();
   setupComplete = false;
   sleepingPreRoll = [];
@@ -1539,6 +1654,9 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (message.activeSkillsHint) activeSkillsHint = message.activeSkillsHint;
     if (typeof message.openTabsSnapshot === "string") {
       activeOpenTabsSnapshot = message.openTabsSnapshot;
+    }
+    if (typeof message.activeGoalSummary === "string") {
+      activeGoalSummary = message.activeGoalSummary;
     }
     if (typeof message.browserAudioPlaying === "boolean") {
       vadGate.setBrowserAudioPlaying(message.browserAudioPlaying);
@@ -1672,6 +1790,18 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     return false;
   }
 
+  if (message.type === "GOAL_CHECKPOINT_EVENT") {
+    // Do NOT duplicate Reply Pill when voiceResponseEnabled is false (Goal Pill already shows full details)
+    // and do NOT force-wake a sleeping WebSocket.
+    if (voiceResponseEnabled && sessionManager.state === SessionState.LISTENING) {
+      console.log(
+        `[HandsFree GoalCheckpoint ${ts()}] status=${message.status} msg="${String(message.question || message.message || "").slice(0, 120)}"`
+      );
+    }
+    sendResponse({ ok: true });
+    return false;
+  }
+
   if (message.type === "OFFSCREEN_MEDIA_STATE") {
     const playing = Boolean(message.browserAudioPlaying);
     if (vadGate.browserAudioPlaying !== playing) {
@@ -1681,6 +1811,14 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       );
     }
     sendResponse({ ok: true, browserAudioPlaying: playing });
+    return false;
+  }
+
+  if (message.type === "OFFSCREEN_PRODUCTIVE_ACTIVITY") {
+    if (sessionManager.state === SessionState.LISTENING) {
+      resetNoiseSleepWatchdog(message.reason || "productive_activity");
+    }
+    sendResponse({ ok: true });
     return false;
   }
 

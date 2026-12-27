@@ -283,7 +283,7 @@ export function buildFunctionDeclarations(behavior = "BLOCKING") {
     {
       name: "click_element",
       description:
-        "Click an interactive element identified by a real sd_* uid from find_elements or get_page_summary.",
+        "Click an interactive element identified by a real sd_* uid from find_elements or get_page_summary. Set dismiss_overlay=true (no uid needed) to automatically close/dismiss any active popup, banner, cookie bar, login modal, or overlay (privacy-first: prefers Close/Reject).",
       behavior: resolvedBehavior,
       parameters: {
         type: "OBJECT",
@@ -291,18 +291,22 @@ export function buildFunctionDeclarations(behavior = "BLOCKING") {
           uid: {
             type: "STRING",
             description:
-              "Real element uid (e.g., sd_1_12) returned by find_elements or get_page_summary.",
+              "Real element uid (e.g., sd_1_12) returned by find_elements or get_page_summary. Optional when dismiss_overlay is true.",
           },
           expected_name: {
             type: "STRING",
             description: "Expected accessible name/label of the element.",
+          },
+          dismiss_overlay: {
+            type: "BOOLEAN",
+            description:
+              "Set true to automatically detect and dismiss the topmost popup, cookie banner, login modal, or overlay in one call.",
           },
           tab_id: {
             type: "INTEGER",
             description: "Optional tab_id; defaults to active tab.",
           },
         },
-        required: ["uid"],
       },
     },
     {
@@ -636,7 +640,7 @@ export function buildFunctionDeclarations(behavior = "BLOCKING") {
     {
       name: "delegate_complex_task",
       description:
-        "Delegate heavy coding, debugging, complex spreadsheet/Google Sheets formulas, tabular data transformations, or deep multi-paragraph analysis to the secondary Flash-Lite reasoning worker. Returns ONLY a short spoken summary; full output is shown in a copyable result card or inserted into the active editor.",
+        "Delegate heavy coding, debugging, complex spreadsheet/Google Sheets formulas, tabular data transformations, or deep multi-paragraph analysis to the secondary Flash-Lite reasoning worker. For genuine multi-step/multi-page browser goals (booking tickets, multi-page forms, comparing & adding to cart), set goal_action='start' with goal (or 'resume'/'stop'/'status' for an active goal). Returns ONLY a short spoken summary.",
       behavior: resolvedBehavior,
       parameters: {
         type: "OBJECT",
@@ -644,7 +648,7 @@ export function buildFunctionDeclarations(behavior = "BLOCKING") {
           task: {
             type: "STRING",
             description:
-              "Full description of the coding, tabular/Sheets, data transformation, or deep analysis task.",
+              "Full description of the coding, tabular/Sheets, data transformation, or deep analysis task (required when goal_action is omitted).",
           },
           task_type: {
             type: "STRING",
@@ -674,8 +678,27 @@ export function buildFunctionDeclarations(behavior = "BLOCKING") {
             description:
               "For tabular tasks, set false when appending rows to an existing table so headers are not duplicated (default true).",
           },
+          goal_action: {
+            type: "STRING",
+            description:
+              "Optional autonomous multi-step browser goal control: 'start', 'resume', 'stop', or 'status'. Leave omitted for single-shot Flash-Lite coding/Sheets/analysis tasks.",
+          },
+          goal: {
+            type: "STRING",
+            description:
+              "Concise multi-step user objective when goal_action='start' (e.g. 'Book 3AC train Bengaluru to Howrah on Dec 30 on IRCTC').",
+          },
+          constraints: {
+            type: "STRING",
+            description:
+              "Optional constraints for goal_action='start' (class, budget, time window, preferred site).",
+          },
+          user_reply: {
+            type: "STRING",
+            description:
+              "User's choice or confirmation when goal_action='resume' (e.g. 'Duronto Express' or 'CAPTCHA solved, continue').",
+          },
         },
-        required: ["task"],
       },
     },
     {

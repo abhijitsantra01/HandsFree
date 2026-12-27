@@ -35,6 +35,7 @@ import {
 } from "./core/media_tools.js";
 import { formatContextUpdateText } from "./voice/live_protocol.js";
 import { runComplexTask, runRawCodeTask, stripHeaderIfRequested } from "./core/complex_worker.js";
+import { GoalRunner, formatActiveGoalSummary, formatShortModelName } from "./core/goal_runner.js";
 import {
   PREFLIGHT_ERROR_TYPES,
   RetryGuard,
@@ -593,6 +594,162 @@ export async function forwardPageAction(tabId, action, params = {}) {
 
   await beginTabOverlay(tabId, formatOverlayLabel(action, params));
   try {
+    // Dedicated 3-tier privacy-first overlay dismiss path (zero overhead on regular actions).
+    if (action === "click_element" && params?.dismiss_overlay === true) {
+      let spawnedPopupTabId = null;
+      const onCreatedPopup = (createdTab) => {
+        if (createdTab && createdTab.openerTabId === tabId && typeof createdTab.id === "number") {
+          spawnedPopupTabId = createdTab.id;
+        }
+      };
+      chrome.tabs?.onCreated?.addListener?.(onCreatedPopup);
+      try {
+        const checkPopupTrap = async () => {
+          if (spawnedPopupTabId !== null) return spawnedPopupTabId;
+          await new Promise((r) => setTimeout(r, 400));
+          return spawnedPopupTabId;
+        };
+
+        // Tier 1: DOM & Open Shadow DOM privacy-first click
+        const tier1 = await sendTabMessageWithEnsure(tabId, {
+          type: "exec_action",
+          action: "dismiss_overlay",
+          params: {},
+        });
+        const t1Data = tier1?.data || {};
+        if (t1Data.dismissed) {
+          const popupId = await checkPopupTrap();
+          if (popupId !== null) {
+            return makeActionResult(
+              false,
+              "ERR_ELEMENT_NOT_INTERACTABLE",
+              "Dismiss click spawned an ad popup tab; stopping retries.",
+              { dismissed: false, spawnedPopupTab: true, popupTabId: popupId }
+            );
+          }
+          return tier1;
+        }
+        // Conditional Escape guard: NEVER fire Escape when no active overlay is confirmed present.
+        if (!t1Data.overlayPresent) {
+          return makeActionResult(true, null, null, {
+            dismissed: false,
+            overlayPresent: false,
+            reason: "no_active_overlay",
+          });
+        }
+
+        const cfg = await getConfig();
+        if (cfg.enableCdp && chrome.debugger) {
+          // Tier 2: Conditional trusted CDP Escape (only when overlay was confirmed present)
+          if (t1Data.needsEscape !== false) {
+            try {
+              await withDebugger(tabId, async (debuggee) => {
+                await cdpDispatchKey(debuggee, "Escape");
+              }, { tabUrl: url });
+              await new Promise((r) => setTimeout(r, 80));
+              const afterEsc = await sendTabMessageWithEnsure(tabId, {
+                type: "exec_action",
+                action: "dismiss_overlay",
+                params: { checkOnly: true },
+              });
+              if (!afterEsc?.data?.overlayPresent) {
+                return makeActionResult(true, null, null, {
+                  dismissed: true,
+                  overlayPresent: false,
+                  method: "cdp_escape",
+                });
+              }
+            } catch (escErr) {
+              console.warn(`${LOG_PREFIX} Overlay Tier 2 CDP Escape failed:`, escErr);
+            }
+          }
+
+          // Tier 3: Cross-origin iframe / closed Shadow DOM fallback via CDP pierce
+          try {
+            const pierceRes = await withDebugger(tabId, async (debuggee) => {
+              const axTree = await chrome.debugger
+                .sendCommand(debuggee, "Accessibility.getFullAXTree", {})
+                .catch(() => null);
+              const closeRe =
+                /(\bclose\b|\bdismiss\b|\bskip\b|\bnot now\b|\bno thanks\b|\breject all\b|\breject\b|\bdecline\b|×|✕|✖)/i;
+              const nodes = axTree?.nodes || [];
+              let bestNode = null;
+              for (const n of nodes) {
+                if (n?.ignored) continue;
+                const role = String(n?.role?.value || "").toLowerCase();
+                if (role !== "button" && role !== "link") continue;
+                const name = String(n?.name?.value || "").trim();
+                if (!name || !closeRe.test(name)) continue;
+                if (typeof n.backendDOMNodeId === "number") {
+                  bestNode = { backendDOMNodeId: n.backendDOMNodeId, name };
+                  if (/^(close|dismiss|reject all|×|✕)$/i.test(name)) break;
+                }
+              }
+              if (!bestNode) return { clicked: false };
+              const box = await chrome.debugger
+                .sendCommand(debuggee, "DOM.getBoxModel", {
+                  backendNodeId: bestNode.backendDOMNodeId,
+                })
+                .catch(() => null);
+              const content = box?.model?.content;
+              if (!Array.isArray(content) || content.length < 8) return { clicked: false };
+              const cx = Math.round((content[0] + content[2] + content[4] + content[6]) / 4);
+              const cy = Math.round((content[1] + content[3] + content[5] + content[7]) / 4);
+              await chrome.debugger.sendCommand(debuggee, "Input.dispatchMouseEvent", {
+                type: "mousePressed",
+                x: cx,
+                y: cy,
+                button: "left",
+                clickCount: 1,
+              });
+              await chrome.debugger.sendCommand(debuggee, "Input.dispatchMouseEvent", {
+                type: "mouseReleased",
+                x: cx,
+                y: cy,
+                button: "left",
+                clickCount: 1,
+              });
+              return { clicked: true, label: bestNode.name, x: cx, y: cy };
+            }, { tabUrl: url });
+
+            if (pierceRes?.clicked) {
+              const popupId = await checkPopupTrap();
+              if (popupId !== null) {
+                return makeActionResult(
+                  false,
+                  "ERR_ELEMENT_NOT_INTERACTABLE",
+                  "Dismiss click spawned an ad popup tab; stopping retries.",
+                  { dismissed: false, spawnedPopupTab: true, popupTabId: popupId }
+                );
+              }
+              await new Promise((r) => setTimeout(r, 80));
+              const afterPierce = await sendTabMessageWithEnsure(tabId, {
+                type: "exec_action",
+                action: "dismiss_overlay",
+                params: { checkOnly: true },
+              });
+              return makeActionResult(true, null, null, {
+                dismissed: !afterPierce?.data?.overlayPresent,
+                overlayPresent: Boolean(afterPierce?.data?.overlayPresent),
+                clickedLabel: pierceRes.label,
+                method: "cdp_pierce_click",
+              });
+            }
+          } catch (pierceErr) {
+            console.warn(`${LOG_PREFIX} Overlay Tier 3 CDP pierce failed:`, pierceErr);
+          }
+        }
+
+        return makeActionResult(false, "ERR_ELEMENT_NOT_INTERACTABLE", "Could not dismiss active overlay.", {
+          dismissed: false,
+          overlayPresent: true,
+          overlayKind: t1Data.overlayKind || "modal",
+        });
+      } finally {
+        chrome.tabs?.onCreated?.removeListener?.(onCreatedPopup);
+      }
+    }
+
     const response = await sendTabMessageWithEnsure(tabId, {
       type: "exec_action",
       action,
@@ -2161,6 +2318,7 @@ async function startVoiceListening() {
   await refreshBrowserAudioState({ forceNotify: false });
   const ctx = buildContextSummaryForVoice();
   const openTabsSnapshot = await getCompactTabSnapshot({ maxTabs: 20 }).catch(() => "");
+  const activeGoalSummary = formatActiveGoalSummary(goalRunner.getState());
   return await chrome.runtime.sendMessage({
     target: "offscreen",
     type: "OFFSCREEN_START",
@@ -2168,6 +2326,7 @@ async function startVoiceListening() {
     apiKey,
     browserAudioPlaying,
     openTabsSnapshot,
+    activeGoalSummary,
     contextSummary: ctx.contextSummary,
     activeSkillsHint: ctx.activeSkillsHint,
   });
@@ -4560,6 +4719,57 @@ const RETRY_GUARDED_TOOLS = new Set([
 async function executeTool(name, args = {}) {
   await ensureInitialized();
 
+  // Phase 4: Zero-growth multi-step Goal Engine handoff via delegate_complex_task.goal_action.
+  // When goal_action is omitted, fall straight through to existing complex_worker.js behavior.
+  if (name === "delegate_complex_task" && args && typeof args.goal_action === "string" && args.goal_action.trim()) {
+    const goalAction = args.goal_action.trim().toLowerCase();
+    if (goalAction === "start") {
+      let targetTabId = typeof args.tab_id === "number" ? args.tab_id : graphManager.graph.active_tab_id;
+      if (typeof targetTabId !== "number") {
+        const [active] = await chrome.tabs.query({ active: true, lastFocusedWindow: true }).catch(() => []);
+        targetTabId = active?.id ?? null;
+      }
+      const goalText = String(args.goal || args.task || "").trim();
+      const res = await goalRunner.start({
+        goal: goalText,
+        constraints: String(args.constraints || "").trim(),
+        tabId: targetTabId,
+      });
+      if (!res?.ok) {
+        return { success: false, ok: false, error: res?.error || "Failed to start goal.", voiceMode: "speak" };
+      }
+      return {
+        success: true,
+        goalStarted: true,
+        goalId: res.goalId,
+        status: "running",
+        message:
+          "Goal started in background. Progress pill is visible; I will pause for choices, CAPTCHA/login, or payment.",
+        voiceMode: "brief",
+      };
+    }
+    if (goalAction === "resume") {
+      const res = await goalRunner.resume(String(args.user_reply || args.task || "").trim());
+      if (!res?.ok) {
+        return { success: false, ok: false, error: "no_paused_goal", voiceMode: "speak" };
+      }
+      return { success: true, goalResumed: true, status: "running", voiceMode: "brief" };
+    }
+    if (goalAction === "stop") {
+      await goalRunner.stop("user_voice_stop");
+      return { success: true, goalStopped: true, status: "stopped", voiceMode: "brief" };
+    }
+    if (goalAction === "status") {
+      return { success: true, ...goalRunner.getStatus(), voiceMode: "speak" };
+    }
+    return {
+      success: false,
+      ok: false,
+      error: `Unsupported goal_action: ${goalAction}`,
+      voiceMode: "speak",
+    };
+  }
+
   // Hard retry circuit-breaker: scoped by (toolName, mode, target) with recovery bypass.
   const bypassRetry = isRetryRecoveryBypass(name, args);
   const retrySig =
@@ -4766,6 +4976,9 @@ chrome.storage?.onChanged?.addListener((changes, areaName) => {
 });
 
 chrome.tabs.onRemoved.addListener(async (tabId) => {
+  if (goalRunner.getState().tabId === tabId && goalRunner.getState().status === "running") {
+    goalRunner.stop("Target tab was closed.").catch(() => {});
+  }
   mediaDuckTracker.clearTab(tabId);
   refreshBrowserAudioState().catch(() => {});
   activeOverlayTasks.delete(tabId);
@@ -4800,6 +5013,368 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
   } catch (error) {
     console.error(`${LOG_PREFIX} Failed to clean up page state for tab ${tabId}:`, error);
   }
+});
+
+async function sendGoalPillToTab(tabId, state) {
+  if (typeof tabId !== "number") return;
+  let theme = "dark";
+  try {
+    const cfg = await getConfig();
+    theme = cfg.theme === "light" ? "light" : "dark";
+  } catch {}
+  try {
+    if (!state || state.status === "idle") {
+      await chrome.tabs.sendMessage(tabId, { type: "SKYDIVE_GOAL_PILL", hide: true });
+      return;
+    }
+    await sendTabMessageWithEnsure(tabId, {
+      type: "SKYDIVE_GOAL_PILL",
+      payload: {
+        ...state,
+        modelLabel: state.lastModel ? formatShortModelName(state.lastModel) : "",
+        theme,
+      },
+    });
+  } catch {
+    // Ignore restricted/closed tabs
+  }
+}
+
+let goalKeepaliveTimer = null;
+function syncGoalKeepalive(status) {
+  if (status === "running") {
+    if (!goalKeepaliveTimer) {
+      goalKeepaliveTimer = setInterval(() => {
+        if (goalRunner.getState().status !== "running") {
+          clearInterval(goalKeepaliveTimer);
+          goalKeepaliveTimer = null;
+        }
+      }, 20_000);
+    }
+  } else if (goalKeepaliveTimer) {
+    clearInterval(goalKeepaliveTimer);
+    goalKeepaliveTimer = null;
+  }
+}
+
+const GOAL_CHECKPOINT_STATUSES = new Set([
+  "paused_choice",
+  "paused_user_action",
+  "paused_payment",
+  "completed",
+  "failed",
+]);
+let lastCheckpointNotifyKey = "";
+
+const goalRunner = new GoalRunner({
+  getApiKey: async () => {
+    const cfg = await getConfig();
+    return String(cfg.geminiApiKey || "").trim();
+  },
+  onProgress: (state) => {
+    syncGoalKeepalive(state.status);
+    sendGoalPillToTab(state.tabId, state).catch(() => {});
+    if (GOAL_CHECKPOINT_STATUSES.has(state.status)) {
+      const key = `${state.goalId}:${state.status}:${state.step}`;
+      if (key !== lastCheckpointNotifyKey) {
+        lastCheckpointNotifyKey = key;
+        hasOffscreenDocument()
+          .then((hasDoc) => {
+            if (!hasDoc) return;
+            chrome.runtime
+              .sendMessage({
+                target: "offscreen",
+                type: "GOAL_CHECKPOINT_EVENT",
+                status: state.status,
+                message: state.checkpoint?.message || state.statusLine || "",
+                question: state.checkpoint?.question || "",
+                options: Array.isArray(state.checkpoint?.options) ? state.checkpoint.options : [],
+              })
+              .catch(() => {});
+          })
+          .catch(() => {});
+      }
+    }
+  },
+  adapters: {
+    observe: async (tabId) => {
+      await flushTabSnapshot(tabId, 0);
+      const summary = graphManager.getPageSummary(tabId);
+      if (summary) return summary;
+      const t = await chrome.tabs.get(tabId).catch(() => null);
+      return {
+        url: t?.url || "",
+        title: t?.title || "",
+        top_actions: [],
+        text_excerpt: "",
+      };
+    },
+    captureScreenshot: async (tabId) => {
+      const tab = await chrome.tabs.get(tabId).catch(() => null);
+      const winId = typeof tab?.windowId === "number" ? tab.windowId : undefined;
+      const dataUrl = await chrome.tabs.captureVisibleTab(winId, {
+        format: "jpeg",
+        quality: 65,
+      });
+      return String(dataUrl || "").replace(/^data:image\/jpeg;base64,/, "");
+    },
+    executeAction: async (tabId, action, pageState = null) => {
+      const act = String(action.action || "").toLowerCase();
+      if (act === "click") {
+        let targetUid = action.uid || null;
+        let clickRes = null;
+        const label = String(action.label || "").trim();
+        if (targetUid) {
+          clickRes = await executeTool("click_element", {
+            tab_id: tabId,
+            uid: targetUid,
+            expected_name: label || undefined,
+          });
+        }
+        // Stale-UID fallback by label on refreshed live page summary
+        if ((!clickRes || clickRes.success === false) && label) {
+          await flushTabSnapshot(tabId, 0);
+          const refreshed = graphManager.getPageSummary(tabId);
+          const needle = label.toLowerCase();
+          const match = (refreshed?.top_actions || []).find((el) =>
+            String(el?.name || "").toLowerCase().includes(needle)
+          );
+          if (match?.uid) {
+            targetUid = match.uid;
+            clickRes = await executeTool("click_element", {
+              tab_id: tabId,
+              uid: match.uid,
+              expected_name: label,
+            });
+          }
+        }
+        const d = clickRes?.data || {};
+        const beforeUrl = d.before_url || pageState?.url || "";
+        let postUrl = d.post_url || beforeUrl;
+        let urlChanged = Boolean(d.url_changed || (beforeUrl && postUrl && postUrl !== beforeUrl));
+        let domMutated = Boolean(d.dom_mutated);
+        let focusedAfter = d.focused_element_after || null;
+        const validationHints = Array.isArray(d.validation_hints) ? d.validation_hints : [];
+
+        // If primary submit/search button DOM click didn't change URL or mutate, try 1 trusted CDP click
+        const isPrimarySubmit = /\b(search|find|submit|continue|next)\b/i.test(label);
+        if (clickRes?.success && isPrimarySubmit && !urlChanged && !domMutated && d.rect && d.rect.width > 0 && d.rect.height > 0) {
+          await new Promise((r) => setTimeout(r, 250));
+          const cx = Math.round(d.rect.x + d.rect.width / 2);
+          const cy = Math.round(d.rect.y + d.rect.height / 2);
+          await withDebugger(tabId, async (debuggee) => {
+            await cdpDispatchClick(debuggee, cx, cy, "left", 1);
+          }).catch(() => {});
+          await new Promise((r) => setTimeout(r, 250));
+          const liveTab = await chrome.tabs.get(tabId).catch(() => null);
+          if (liveTab?.url && liveTab.url !== beforeUrl) {
+            postUrl = liveTab.url;
+            urlChanged = true;
+          } else {
+            await flushTabSnapshot(tabId, 0);
+            const afterSummary = graphManager.getPageSummary(tabId);
+            if (afterSummary?.focused_element) {
+              focusedAfter = {
+                tag: afterSummary.focused_element.tag,
+                label: afterSummary.focused_element.name,
+                value: afterSummary.focused_element.value,
+                placeholder: "",
+              };
+            }
+          }
+        }
+
+        let note = "";
+        if (clickRes?.success && !urlChanged && focusedAfter && (focusedAfter.label || focusedAfter.value)) {
+          note = `Clicked '${label || targetUid}', URL did not change, and focus jumped to ${focusedAfter.tag || "input"} '${focusedAfter.label || ""}' (value='${focusedAfter.value || ""}').`;
+          if (validationHints.length > 0) {
+            note += ` Hints: ${validationHints.join(" | ")}`;
+          }
+        }
+
+        return {
+          ok: Boolean(clickRes?.success),
+          urlChanged,
+          focusedElementAfter: focusedAfter,
+          validationHints,
+          note: note || undefined,
+          error: clickRes?.error_message || null,
+        };
+      }
+      if (act === "dismiss_overlay") {
+        const res = await executeTool("click_element", { tab_id: tabId, dismiss_overlay: true });
+        return { ok: Boolean(res?.success), error: res?.error_message || null };
+      }
+      if (act === "select_dropdown") {
+        const res = await sendTabMessageWithEnsure(tabId, {
+          type: "exec_action",
+          action: "select_dropdown",
+          params: {
+            text: String(action.text || action.label || ""),
+            uid: action.uid || null,
+          },
+        });
+        const d = res?.data || {};
+        if (d.dropdownStillOpen && d.rect && d.rect.width > 0 && d.rect.height > 0) {
+          const cx = Math.round(d.rect.x + d.rect.width / 2);
+          const cy = Math.round(d.rect.y + d.rect.height / 2);
+          await withDebugger(tabId, async (debuggee) => {
+            await cdpDispatchClick(debuggee, cx, cy, "left", 1);
+          }).catch(() => {});
+        }
+        return {
+          ok: Boolean(res?.success),
+          selectedText: d.selectedText || null,
+          error: res?.error_message || null,
+        };
+      }
+      if (act === "type") {
+        const wantDropdown = Boolean(action.selectOption);
+        const isTravelCombo = /\b(from|to|origin|destination|leaving|going)\b/i.test(
+          String(action.label || "")
+        );
+        if (action.useCdpTyping || wantDropdown) {
+          if (action.uid) {
+            await executeTool("click_element", { tab_id: tabId, uid: action.uid });
+          }
+          await withDebugger(tabId, async (debuggee) => {
+            await chrome.debugger.sendCommand(debuggee, "Input.insertText", {
+              text: String(action.text || ""),
+            });
+            if (!wantDropdown && action.pressEnter) {
+              await cdpDispatchKey(debuggee, "Enter");
+            }
+          });
+          if (wantDropdown) {
+            await new Promise((r) => setTimeout(r, 350));
+            const dropRes = await sendTabMessageWithEnsure(tabId, {
+              type: "exec_action",
+              action: "select_dropdown",
+              params: { text: String(action.selectOption || action.text || "") },
+            });
+            const d = dropRes?.data || {};
+            if (d.dropdownStillOpen && d.rect && d.rect.width > 0 && d.rect.height > 0) {
+              const cx = Math.round(d.rect.x + d.rect.width / 2);
+              const cy = Math.round(d.rect.y + d.rect.height / 2);
+              await withDebugger(tabId, async (debuggee) => {
+                await cdpDispatchClick(debuggee, cx, cy, "left", 1);
+              }).catch(() => {});
+            }
+            return {
+              ok: Boolean(dropRes?.success),
+              selectedText: d.selectedText || null,
+              note: d.selectedText ? `Selected dropdown '${d.selectedText}'.` : undefined,
+              error: dropRes?.error_message || null,
+            };
+          }
+          if (isTravelCombo) {
+            await new Promise((r) => setTimeout(r, 350));
+            await flushTabSnapshot(tabId, 0);
+            const dropOpts = (graphManager.getPageSummary(tabId)?.top_actions || [])
+              .filter((el) => el.in_dropdown)
+              .slice(0, 4)
+              .map((el) => el.name);
+            if (dropOpts.length > 0) {
+              return {
+                ok: true,
+                dropdownOptions: dropOpts,
+                note: `Autocomplete options open: ${dropOpts.join(", ")}. Call select_dropdown next.`,
+              };
+            }
+          }
+          return { ok: true };
+        }
+        const res = await executeTool("type_text", {
+          tab_id: tabId,
+          uid: action.uid,
+          text: String(action.text || ""),
+          press_enter: Boolean(action.pressEnter),
+        });
+        let note;
+        if (isTravelCombo && res?.success) {
+          await new Promise((r) => setTimeout(r, 350));
+          await flushTabSnapshot(tabId, 0);
+          const dropOpts = (graphManager.getPageSummary(tabId)?.top_actions || [])
+            .filter((el) => el.in_dropdown)
+            .slice(0, 4)
+            .map((el) => el.name);
+          if (dropOpts.length > 0) {
+            note = `Autocomplete options open: ${dropOpts.join(", ")}. Call select_dropdown next.`;
+          }
+        }
+        return { ok: Boolean(res?.success), note, error: res?.error_message || null };
+      }
+      if (act === "click_xy") {
+        const xNorm = Math.max(0, Math.min(1000, Number(action.xNorm) || 0));
+        const yNorm = Math.max(0, Math.min(1000, Number(action.yNorm) || 0));
+        const beforeUrl = pageState?.url || "";
+        const clickInfo = await withDebugger(tabId, async (debuggee) => {
+          // Attach debugger FIRST so infobar viewport shift is reflected in live visualViewport
+          const vpRes = await cdpEvaluate(
+            debuggee,
+            `(() => {
+              const vv = window.visualViewport;
+              return {
+                w: vv?.width || window.innerWidth || 1280,
+                h: vv?.height || window.innerHeight || 720,
+                dpr: window.devicePixelRatio || 1,
+              };
+            })()`
+          );
+          const vp = vpRes?.result?.value || { w: 1280, h: 720, dpr: 1 };
+          const x = Math.round((xNorm / 1000) * vp.w);
+          const y = Math.round((yNorm / 1000) * vp.h);
+
+          const hitRes = await cdpEvaluate(
+            debuggee,
+            `(() => {
+              const el = document.elementFromPoint(${x}, ${y});
+              if (!el) return { hitTag: "", hitText: "" };
+              return {
+                hitTag: String(el.tagName || "").toLowerCase(),
+                hitText: String(el.getAttribute?.("aria-label") || el.innerText || el.textContent || "").replace(/\\s+/g, " ").trim().slice(0, 60),
+              };
+            })()`
+          );
+          const hit = hitRes?.result?.value || { hitTag: "", hitText: "" };
+
+          await chrome.debugger.sendCommand(debuggee, "Input.dispatchMouseEvent", {
+            type: "mouseMoved",
+            x,
+            y,
+          });
+          await cdpDispatchClick(debuggee, x, y, "left", 1);
+          return { x, y, dpr: vp.dpr, hitTag: hit.hitTag, hitText: hit.hitText };
+        });
+        await new Promise((r) => setTimeout(r, 120));
+        const liveTab = await chrome.tabs.get(tabId).catch(() => null);
+        const urlChanged = Boolean(beforeUrl && liveTab?.url && liveTab.url !== beforeUrl);
+        return {
+          ok: true,
+          ...clickInfo,
+          urlChanged,
+          note: clickInfo.hitText
+            ? `Clicked (${clickInfo.x},${clickInfo.y}) hitting <${clickInfo.hitTag}> "${clickInfo.hitText}".`
+            : `Clicked (${clickInfo.x},${clickInfo.y}).`,
+        };
+      }
+      if (act === "scroll") {
+        const res = await forwardPageAction(tabId, "scroll_page", {
+          direction: action.direction || "down",
+        });
+        return { ok: Boolean(res?.success), error: res?.error_message || null };
+      }
+      if (act === "navigate" && action.url) {
+        await chrome.tabs.update(tabId, { url: String(action.url) });
+        return { ok: true };
+      }
+      if (act === "wait") {
+        await new Promise((r) => setTimeout(r, 600));
+        return { ok: true };
+      }
+      return { ok: false, error: `Unsupported goal action: ${act}` };
+    },
+  },
 });
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -5147,6 +5722,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const cid = message.confirmation_id;
     const approved = Boolean(message.approved);
     sendReplyPillToActiveTab({ hide: true }).catch(() => {});
+    hasOffscreenDocument()
+      .then((ok) => {
+        if (ok) {
+          chrome.runtime
+            .sendMessage({
+              target: "offscreen",
+              type: "OFFSCREEN_PRODUCTIVE_ACTIVITY",
+              reason: "resolve_confirmation",
+            })
+            .catch(() => {});
+        }
+      })
+      .catch(() => {});
     if (!approved) {
       toolRegistry._pendingConfirmations.delete(cid);
       sendResponse({ ok: true, status: "cancelled" });
@@ -5215,10 +5803,55 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return false;
   }
 
+  if (message?.type === "START_GOAL_TASK") {
+    (async () => {
+      let targetTabId = typeof message.tabId === "number" ? message.tabId : null;
+      if (targetTabId === null) {
+        const [active] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+        targetTabId = active?.id ?? null;
+      }
+      const res = await goalRunner.start({
+        goal: message.goal,
+        constraints: message.constraints || "",
+        tabId: targetTabId,
+        maxSteps: message.maxSteps,
+      });
+      sendResponse(res);
+    })().catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+    return true;
+  }
+
+  if (message?.type === "RESUME_GOAL_TASK") {
+    goalRunner
+      .resume(message.userReply || "")
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+    return true;
+  }
+
+  if (message?.type === "STOP_GOAL_TASK") {
+    goalRunner
+      .stop(message.reason || "Stopped by user.")
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+    return true;
+  }
+
+  if (message?.type === "GET_GOAL_STATUS") {
+    sendResponse({ ok: true, state: goalRunner.getState() });
+    return false;
+  }
+
   if (message?.type === "GET_TAB_SNAPSHOT") {
     getCompactTabSnapshot({ maxTabs: 20 })
-      .then((openTabs) => sendResponse({ ok: true, openTabs }))
-      .catch(() => sendResponse({ ok: false, openTabs: "" }));
+      .then((openTabs) =>
+        sendResponse({
+          ok: true,
+          openTabs,
+          activeGoalSummary: formatActiveGoalSummary(goalRunner.getState()),
+        })
+      )
+      .catch(() => sendResponse({ ok: false, openTabs: "", activeGoalSummary: "" }));
     return true;
   }
 

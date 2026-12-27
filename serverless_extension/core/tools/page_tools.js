@@ -159,9 +159,30 @@ export class PageTools {
     return await this.bridge.dispatchCommand("refresh_page_state", { tab_id: tabId });
   }
 
-  async click_element({ uid, tab_id = null, expected_name = null, confirmation_id = null } = {}) {
+  async click_element({
+    uid = null,
+    tab_id = null,
+    expected_name = null,
+    dismiss_overlay = false,
+    confirmation_id = null,
+  } = {}) {
     const { tabId, error } = this._resolveTargetTab(tab_id);
     if (error) return error;
+
+    if (dismiss_overlay === true) {
+      const decision = this.policy.authorize("click_element", {
+        elementName: "Dismiss overlay",
+        sensitive: false,
+        targetKey: `dismiss_overlay:${tabId}`,
+        confirmationId: confirmation_id,
+      });
+      if (!decision.allowed) return this.policy.toToolDict(decision);
+
+      return await this.bridge.dispatchCommand("click_element", {
+        tab_id: tabId,
+        dismiss_overlay: true,
+      });
+    }
 
     const [valid, errCode] = this.graphManager.validateElement(tabId, uid);
     if (!valid) {

@@ -211,6 +211,8 @@
     }
 
     el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+    const targetRect = el.getBoundingClientRect();
+    const beforeUrl = window.location.href;
 
     let domMutated = false;
     const observer = new MutationObserver(() => {
@@ -232,12 +234,44 @@
       globalThis.SkyDiveContentFlush();
     }
     const focusedInput = getFocusedInputInfo();
+    const activeEl = globalThis.SkyDiveDomWalker?.getDeepActiveElement?.() || document.activeElement;
+    let focusedAfter = null;
+    if (activeEl && activeEl !== document.body && activeEl !== document.documentElement) {
+      const aTag = String(activeEl.tagName || "").toLowerCase();
+      const isSens = aTag === "input" && String(activeEl.getAttribute?.("type") || "").toLowerCase() === "password";
+      focusedAfter = {
+        tag: aTag,
+        label: sanitizeText(getElementName(activeEl)).slice(0, 60),
+        value: isSens ? "[REDACTED]" : sanitizeText(activeEl.value || "").slice(0, 60),
+        placeholder: sanitizeText(activeEl.getAttribute?.("placeholder") || "").slice(0, 60),
+      };
+    }
+
+    const validationHints = [];
+    try {
+      const errNodes = document.querySelectorAll('[role="alert"], [aria-invalid="true"], .error, .validation-error');
+      for (const n of errNodes) {
+        if (validationHints.length >= 3) break;
+        const txt = sanitizeText(n.innerText || n.textContent || "").slice(0, 80);
+        if (txt && !validationHints.includes(txt)) validationHints.push(txt);
+      }
+    } catch {}
 
     return makeResponse(true, null, null, {
       clicked: true,
+      before_url: beforeUrl,
       post_url: window.location.href,
+      url_changed: window.location.href !== beforeUrl,
       dom_mutated: domMutated,
+      rect: {
+        x: Math.round(targetRect.x || targetRect.left || 0),
+        y: Math.round(targetRect.y || targetRect.top || 0),
+        width: Math.round(targetRect.width || 0),
+        height: Math.round(targetRect.height || 0),
+      },
       focused_input: focusedInput,
+      focused_element_after: focusedAfter,
+      validation_hints: validationHints,
     });
   }
 
@@ -495,9 +529,333 @@
     });
   }
 
+  const OVERLAY_P1_RE =
+    /(\bclose\b|\bdismiss\b|\bskip\b|\bnot now\b|\bno thanks\b|\bmaybe later\b|\bcontinue without\b|×|✕|✖|╳|^x$)/i;
+  const OVERLAY_P2_RE =
+    /(\breject all\b|\breject\b|\bdecline\b|\bessential only\b|\bnecessary only\b|\bdeny\b|\bonly necessary\b)/i;
+  const OVERLAY_P3_COOKIE_RE =
+    /(\baccept all\b|\baccept\b|\bgot it\b|\bok\b|\bi agree\b)/i;
+  const OVERLAY_FORBIDDEN_ACCEPT_RE =
+    /(\baccept\b|\ballow\b|\bcontinue\b|\bsign in\b|\blog in\b|\bsubscribe\b|\bupgrade\b|\bturn on\b|\benable\b)/i;
+
+  function classifyOverlayKindLocal(rawText = "") {
+    const walker = globalThis.SkyDiveDomWalker;
+    if (typeof walker?.classifyOverlayKind === "function") {
+      return walker.classifyOverlayKind(rawText);
+    }
+    const text = String(rawText || "").toLowerCase();
+    if (/\b(sign in|log in|login|create account|continue with google|one tap|register|sign up|forgot password)\b/i.test(text)) {
+      return "login";
+    }
+    if (/\b(subscribe|subscription|paywall|membership|unlock article|free trial|upgrade to|premium)\b/i.test(text)) {
+      return "paywall";
+    }
+    if (/\b(notifications?|push alerts?|enable alerts?|allow notifications?|stay updated)\b/i.test(text)) {
+      return "notification";
+    }
+    if (/\b(cookie|cookies|consent|gdpr|privacy preference|privacy policy|we use cookies|manage preferences|tracking)\b/i.test(text)) {
+      return "cookie";
+    }
+    return "modal";
+  }
+
+  /**
+   * Privacy-first overlay dismiss candidate ranker:
+   *  - Priority 1 (300+): Close / Dismiss / Skip / Not now / No thanks / × / top-right icon
+   *  - Priority 2 (200+): Reject all / Reject / Decline / Essential only / Necessary only / Deny
+   *  - Priority 3 (100+): Accept / Got it / OK / I agree — ONLY on cookie/consent banners
+   *    AND ONLY when zero Priority 1 or Priority 2 controls exist.
+   *  - NEVER picks Accept / Allow / Continue on login walls, paywalls, or notification prompts.
+   */
+  function rankOverlayDismissCandidates(candidates = [], overlayMeta = {}) {
+    const overlayKind = String(
+      overlayMeta?.kind || classifyOverlayKindLocal(overlayMeta?.text || "")
+    ).toLowerCase();
+    const isCookieBanner = overlayKind === "cookie";
+
+    const scoredP1 = [];
+    const scoredP2 = [];
+    const scoredP3 = [];
+
+    for (const c of candidates || []) {
+      if (!c || c.ignored) continue;
+      const label = sanitizeText(c.label || c.name || "");
+      const isTopRight = Boolean(c.isTopRightCloseIcon) || /close popup/i.test(label);
+
+      if (OVERLAY_P1_RE.test(label) || isTopRight) {
+        let score = 300;
+        if (/^(close|dismiss|×|✕|✖|╳|x)$/i.test(label)) score += 30;
+        else if (/close popup/i.test(label)) score += 25;
+        else if (/(not now|no thanks|maybe later|skip|continue without)/i.test(label)) score += 20;
+        else score += 10;
+        // Prefer concise exact labels over long sentences
+        score -= Math.min(10, Math.floor(label.length / 20));
+        scoredP1.push({ ...c, priority: 1, score });
+        continue;
+      }
+
+      if (OVERLAY_P2_RE.test(label)) {
+        let score = 200;
+        if (/reject all/i.test(label)) score += 30;
+        else if (/(essential only|necessary only|only necessary)/i.test(label)) score += 25;
+        else if (/^(reject|decline|deny)$/i.test(label)) score += 20;
+        else score += 10;
+        score -= Math.min(10, Math.floor(label.length / 20));
+        scoredP2.push({ ...c, priority: 2, score });
+        continue;
+      }
+
+      if (isCookieBanner && OVERLAY_P3_COOKIE_RE.test(label)) {
+        let score = 100;
+        if (/^(got it|ok)$/i.test(label)) score += 15;
+        else if (/accept all/i.test(label)) score += 5;
+        scoredP3.push({ ...c, priority: 3, score });
+      }
+      // Explicitly never add Accept/Allow/Continue for login, paywall, notification, or generic modals
+      void OVERLAY_FORBIDDEN_ACCEPT_RE;
+    }
+
+    const byScoreDesc = (a, b) => b.score - a.score;
+    scoredP1.sort(byScoreDesc);
+    scoredP2.sort(byScoreDesc);
+    if (scoredP1.length > 0 || scoredP2.length > 0) {
+      return [...scoredP1, ...scoredP2];
+    }
+    scoredP3.sort(byScoreDesc);
+    return scoredP3;
+  }
+
+  function clickDomControl(el) {
+    try {
+      el.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    } catch {}
+    const eventOpts = { bubbles: true, cancelable: true, view: window };
+    try {
+      el.dispatchEvent(new PointerEvent("pointerdown", eventOpts));
+      el.dispatchEvent(new MouseEvent("mousedown", eventOpts));
+      el.dispatchEvent(new PointerEvent("pointerup", eventOpts));
+      el.dispatchEvent(new MouseEvent("mouseup", eventOpts));
+    } catch {}
+    try {
+      el.click();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function isOverlayStillVisible(ovEl) {
+    if (!ovEl || !ovEl.isConnected) return false;
+    if (ovEl.hasAttribute?.("hidden")) return false;
+    try {
+      const style = window.getComputedStyle(ovEl);
+      if (style.display === "none" || style.visibility === "hidden" || parseFloat(style.opacity) === 0) {
+        return false;
+      }
+      const r = ovEl.getBoundingClientRect();
+      return r.width >= 40 && r.height >= 24;
+    } catch {
+      return false;
+    }
+  }
+
+  async function dismissOverlay(params = {}) {
+    const walker = globalThis.SkyDiveDomWalker;
+    if (!walker || typeof walker.detectActiveOverlays !== "function") {
+      return makeResponse(false, "ERR_STALE_ELEMENT", "DOM walker overlay detection is unavailable.");
+    }
+
+    const checkOnly = Boolean(params?.checkOnly);
+    const { overlays, crossOriginIframes } = walker.detectActiveOverlays();
+    const hasCrossOriginIframe = Array.isArray(crossOriginIframes) && crossOriginIframes.length > 0;
+    const iframeRect = hasCrossOriginIframe ? crossOriginIframes[0].rect : null;
+
+    if (overlays.length === 0 && !hasCrossOriginIframe) {
+      return makeResponse(true, null, null, {
+        dismissed: false,
+        overlayPresent: false,
+        hasCrossOriginIframe: false,
+        needsEscape: false,
+        needsCdpPierce: false,
+        reason: "no_active_overlay",
+      });
+    }
+
+    if (checkOnly) {
+      return makeResponse(true, null, null, {
+        dismissed: false,
+        overlayPresent: true,
+        overlayKind: overlays[0]?.kind || "iframe",
+        hasCrossOriginIframe,
+        iframeRect,
+      });
+    }
+
+    // Tier 1: DOM & Open Shadow DOM privacy-first click
+    if (overlays.length > 0) {
+      const top = overlays[0];
+      const rawControls = walker.queryOverlayInteractiveElements(top.el, top.rect);
+      const ranked = rankOverlayDismissCandidates(rawControls, { kind: top.kind });
+      if (ranked.length > 0) {
+        const target = ranked[0];
+        const clicked = clickDomControl(target.el);
+        if (clicked) {
+          await new Promise((r) => setTimeout(r, 80));
+          const stillThere = isOverlayStillVisible(top.el);
+          if (!stillThere) {
+            return makeResponse(true, null, null, {
+              dismissed: true,
+              overlayPresent: false,
+              overlayKind: top.kind,
+              clickedLabel: target.label || "",
+              priority: target.priority,
+              method: target.inShadow ? "shadow_dom_click" : "dom_click",
+            });
+          }
+        }
+        return makeResponse(true, null, null, {
+          dismissed: false,
+          overlayPresent: true,
+          overlayKind: top.kind,
+          clickedLabel: target.label || "",
+          hasCrossOriginIframe,
+          iframeRect,
+          needsEscape: true,
+          needsCdpPierce: hasCrossOriginIframe || top.isShadowHost,
+        });
+      }
+    }
+
+    return makeResponse(true, null, null, {
+      dismissed: false,
+      overlayPresent: true,
+      overlayKind: overlays[0]?.kind || "iframe",
+      hasCrossOriginIframe,
+      iframeRect,
+      needsEscape: overlays.length > 0,
+      needsCdpPierce: hasCrossOriginIframe || Boolean(overlays[0]?.isShadowHost),
+    });
+  }
+
+  const DROPDOWN_PROMO_PENALTY_RE =
+    /\b(search with ai|explore everywhere|multi[\s-]?city|nearby airports|everywhere|anywhere)\b/i;
+
+  /**
+   * Pure autocomplete/dropdown option ranker.
+   * Strongly prefers exact/prefix/IATA code matches and penalizes promo/nav rows.
+   */
+  function rankDropdownOptions(options = [], query = "") {
+    const q = sanitizeText(query || "");
+    const qWords = q ? q.split(" ").filter((w) => w.length >= 2) : [];
+    const codeMatch = String(query || "").match(/\(([A-Za-z]{3})\)/);
+    const wantedCode = codeMatch ? codeMatch[1].toLowerCase() : "";
+
+    const scored = [];
+    for (const opt of options || []) {
+      const text = sanitizeText(opt?.text || opt?.label || opt?.name || "");
+      if (!text) continue;
+      let score = 0;
+
+      if (DROPDOWN_PROMO_PENALTY_RE.test(text)) {
+        score -= 200;
+      }
+      if (q && text === q) score += 200;
+      else if (q && text.startsWith(q)) score += 120;
+      else if (q && text.includes(q)) score += 80;
+
+      if (wantedCode && text.includes(`(${wantedCode})`)) {
+        score += 60;
+      }
+      for (const w of qWords) {
+        if (text.includes(w)) score += 20;
+      }
+      // Prefer tighter concise option matches over sprawling multi-line rows
+      score -= Math.min(25, Math.floor(text.length / 15));
+      scored.push({ ...opt, score });
+    }
+    scored.sort((a, b) => b.score - a.score);
+    return scored;
+  }
+
+  /**
+   * Select an option inside an active autocomplete/combobox dropdown using a
+   * React/SPA-safe mouse sequence WITHOUT pre-blurring the input.
+   */
+  async function selectDropdownOption(query = "", optionalUid = null) {
+    const walker = globalThis.SkyDiveDomWalker;
+    let target = null;
+
+    if (optionalUid && walker?.getElementByUid) {
+      const directEl = walker.getElementByUid(optionalUid);
+      if (directEl && directEl.isConnected && isElementVisible(directEl)) {
+        target = {
+          el: directEl,
+          text: sanitizeText(directEl.innerText || directEl.textContent || ""),
+          rect: directEl.getBoundingClientRect(),
+          dropdownEl: directEl.closest?.('[role="listbox"], [role="menu"]') || null,
+        };
+      }
+    }
+
+    if (!target) {
+      const openOptions =
+        typeof walker?.extractDropdownOptions === "function"
+          ? walker.extractDropdownOptions()
+          : [];
+      const ranked = rankDropdownOptions(openOptions, query);
+      if (ranked.length === 0 || ranked[0].score < 0) {
+        return makeResponse(false, "ERR_ELEMENT_NOT_FOUND", `No matching dropdown option for "${query}".`, {
+          ok: false,
+          selectedText: null,
+          dropdownStillOpen: openOptions.length > 0,
+        });
+      }
+      target = ranked[0];
+    }
+
+    const el = target.el;
+    const rect = target.rect || el.getBoundingClientRect();
+    // React/SPA-safe non-blurring selection sequence (NO focus()/blur() before mousedown)
+    const eventOpts = { bubbles: true, cancelable: true, view: window };
+    try {
+      el.dispatchEvent(new PointerEvent("pointerdown", eventOpts));
+      el.dispatchEvent(new MouseEvent("mousedown", eventOpts));
+      el.dispatchEvent(new PointerEvent("pointerup", eventOpts));
+      el.dispatchEvent(new MouseEvent("mouseup", eventOpts));
+    } catch {}
+    try {
+      el.click();
+    } catch {}
+
+    await new Promise((r) => setTimeout(r, 60));
+    const stillOpen = Boolean(
+      target.dropdownEl && isOverlayStillVisible(target.dropdownEl)
+    );
+    return makeResponse(true, null, null, {
+      ok: true,
+      selectedText: target.text || target.label || "",
+      dropdownStillOpen: stillOpen,
+      rect: {
+        x: Math.round(rect.x || rect.left || 0),
+        y: Math.round(rect.y || rect.top || 0),
+        width: Math.round(rect.width || 0),
+        height: Math.round(rect.height || 0),
+      },
+    });
+  }
+
   async function execute(action, params) {
     if (action === "click_element") {
+      if (params?.dismiss_overlay) {
+        return dismissOverlay(params);
+      }
       return clickElement(params);
+    }
+    if (action === "dismiss_overlay") {
+      return dismissOverlay(params);
+    }
+    if (action === "select_dropdown") {
+      return selectDropdownOption(params?.text || params?.query || "", params?.uid || null);
     }
     if (action === "type_text") {
       return typeText(params);
@@ -517,6 +875,11 @@
     clickElement,
     typeText,
     scrollPage,
+    dismissOverlay,
+    rankOverlayDismissCandidates,
+    selectDropdownOption,
+    rankDropdownOptions,
+    classifyOverlayKind: classifyOverlayKindLocal,
     findScrollableContainer,
     getFocusedInputInfo,
   };
