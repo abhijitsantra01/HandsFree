@@ -909,6 +909,13 @@ body.setup-page {
   color: var(--text-secondary);
 }
 
+.field-hint {
+  margin: 6px 0 0;
+  font-size: 12.5px;
+  color: var(--text-muted);
+  line-height: 1.4;
+}
+
 .setup-page input[type="text"],
 .setup-page input[type="password"],
 .setup-page input[type="number"],

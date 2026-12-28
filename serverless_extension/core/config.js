@@ -7,6 +7,32 @@ export const ALLOWED_VOICE_LOCK_STRICTNESS = Object.freeze(["relaxed", "balanced
 export const ALLOWED_MIC_SENSITIVITY = Object.freeze(["standard", "high", "max"]);
 export const ALLOWED_THEMES = Object.freeze(["dark", "light"]);
 
+export const SUPPORTED_RESPONSE_LANGUAGES = Object.freeze([
+  Object.freeze({ code: "auto", label: "Auto (Match My Language)", name: "Auto", nonLatin: false }),
+  Object.freeze({ code: "en", label: "English", name: "English", nonLatin: false }),
+  Object.freeze({ code: "hi", label: "Hindi (हिन्दी)", name: "Hindi", nonLatin: true }),
+  Object.freeze({ code: "bn", label: "Bengali (বাংলা)", name: "Bengali", nonLatin: true }),
+  Object.freeze({ code: "ta", label: "Tamil (தமிழ்)", name: "Tamil", nonLatin: true }),
+  Object.freeze({ code: "te", label: "Telugu (తెలుగు)", name: "Telugu", nonLatin: true }),
+  Object.freeze({ code: "kn", label: "Kannada (ಕನ್ನಡ)", name: "Kannada", nonLatin: true }),
+  Object.freeze({ code: "mr", label: "Marathi (मराठी)", name: "Marathi", nonLatin: true }),
+  Object.freeze({ code: "gu", label: "Gujarati (ગુજરાતી)", name: "Gujarati", nonLatin: true }),
+  Object.freeze({ code: "ml", label: "Malayalam (മലയാളം)", name: "Malayalam", nonLatin: true }),
+  Object.freeze({ code: "pa", label: "Punjabi (ਪੰਜਾਬੀ)", name: "Punjabi", nonLatin: true }),
+  Object.freeze({ code: "es", label: "Spanish (Español)", name: "Spanish", nonLatin: false }),
+  Object.freeze({ code: "fr", label: "French (Français)", name: "French", nonLatin: false }),
+  Object.freeze({ code: "de", label: "German (Deutsch)", name: "German", nonLatin: false }),
+  Object.freeze({ code: "ja", label: "Japanese (日本語)", name: "Japanese", nonLatin: true }),
+]);
+
+const RESPONSE_LANGUAGE_MAP = new Map(
+  SUPPORTED_RESPONSE_LANGUAGES.map((entry) => [entry.code, entry])
+);
+
+export const NON_LATIN_RESPONSE_LANGUAGES = new Set(
+  SUPPORTED_RESPONSE_LANGUAGES.filter((entry) => entry.nonLatin).map((entry) => entry.code)
+);
+
 export const DEFAULT_CONFIG = Object.freeze({
   geminiApiKey: "",
   primaryModel: "models/gemini-4-live",
@@ -17,6 +43,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   showOverlay: true,
   voiceResponseEnabled: true,
   responseMode: "quiet",
+  responseLanguage: "auto",
   allowInterruption: true,
   sleepTimeoutSec: 15,
   theme: "dark",
@@ -31,6 +58,16 @@ export const DEFAULT_CONFIG = Object.freeze({
   languageCode: "en-US",
   voiceName: "",
 });
+
+export function normalizeResponseLanguage(value) {
+  const code = String(value || "").trim().toLowerCase();
+  return RESPONSE_LANGUAGE_MAP.has(code) ? code : DEFAULT_CONFIG.responseLanguage;
+}
+
+export function getResponseLanguageName(value) {
+  const code = normalizeResponseLanguage(value);
+  return RESPONSE_LANGUAGE_MAP.get(code)?.name || "Auto";
+}
 
 export function normalizeMicSensitivity(value) {
   const s = String(value || "").toLowerCase();
@@ -65,6 +102,7 @@ export async function getConfig() {
   };
   merged.sleepTimeoutSec = clampSleepTimeoutSec(merged.sleepTimeoutSec);
   merged.theme = normalizeTheme(merged.theme);
+  merged.responseLanguage = normalizeResponseLanguage(merged.responseLanguage);
   merged.voiceLockEnabled = Boolean(merged.voiceLockEnabled);
   merged.voiceLockStrictness = normalizeVoiceLockStrictness(merged.voiceLockStrictness);
   merged.micSensitivity = normalizeMicSensitivity(merged.micSensitivity);
@@ -84,6 +122,8 @@ export async function saveConfig(patch = {}) {
         next[key] = normalizeMicSensitivity(patch[key]);
       } else if (key === "theme") {
         next[key] = normalizeTheme(patch[key]);
+      } else if (key === "responseLanguage") {
+        next[key] = normalizeResponseLanguage(patch[key]);
       } else if (key === "voiceLockEnabled") {
         next[key] = Boolean(patch[key]);
       } else if (key === "autoDuckMedia") {

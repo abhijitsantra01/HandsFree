@@ -3,6 +3,7 @@ import {
   clampSleepTimeoutSec,
   getConfig,
   normalizeMicSensitivity,
+  normalizeResponseLanguage,
   normalizeTheme,
   normalizeVoiceLockStrictness,
   resetConfig,
@@ -23,6 +24,7 @@ const fallbackModelInput = document.getElementById("fallback-model");
 const thinkingLevelSelect = document.getElementById("thinking-level");
 const sleepTimeoutInput = document.getElementById("sleep-timeout");
 const responseModeSelect = document.getElementById("response-mode");
+const responseLanguageSelect = document.getElementById("responseLanguageSelect");
 const voiceResponseInput = document.getElementById("voice-response-enabled");
 const allowInterruptionInput = document.getElementById("allow-interruption");
 const showOverlayInput = document.getElementById("show-overlay");
@@ -241,7 +243,18 @@ async function captureAudioSegments(segments, onProgress) {
 function applyTheme(theme) {
   const normalized = normalizeTheme(theme);
   document.documentElement.dataset.theme = normalized;
-  if (autoDuckMediaInput) {
+  if (responseLanguageSelect) {
+  responseLanguageSelect.addEventListener("change", async () => {
+    const responseLanguage = normalizeResponseLanguage(responseLanguageSelect.value);
+    await persistVoiceSettings({ responseLanguage });
+    saveMsg.textContent = "Language saved!";
+    setTimeout(() => {
+      if (saveMsg.textContent === "Language saved!") saveMsg.textContent = "";
+    }, 1800);
+  });
+}
+
+if (autoDuckMediaInput) {
   autoDuckMediaInput.addEventListener("change", async () => {
     await persistVoiceSettings({ autoDuckMedia: Boolean(autoDuckMediaInput.checked) });
   });
@@ -265,10 +278,24 @@ async function syncConfigUi() {
   thinkingLevelSelect.value = cfg.thinkingLevel || DEFAULT_CONFIG.thinkingLevel;
   sleepTimeoutInput.value = String(clampSleepTimeoutSec(cfg.sleepTimeoutSec));
   responseModeSelect.value = cfg.responseMode === "normal" ? "normal" : "quiet";
+  if (responseLanguageSelect) {
+    responseLanguageSelect.value = normalizeResponseLanguage(cfg.responseLanguage);
+  }
   voiceResponseInput.checked = cfg.voiceResponseEnabled !== false;
   allowInterruptionInput.checked = cfg.allowInterruption !== false;
   showOverlayInput.checked = cfg.showOverlay !== false;
-  if (autoDuckMediaInput) {
+  if (responseLanguageSelect) {
+  responseLanguageSelect.addEventListener("change", async () => {
+    const responseLanguage = normalizeResponseLanguage(responseLanguageSelect.value);
+    await persistVoiceSettings({ responseLanguage });
+    saveMsg.textContent = "Language saved!";
+    setTimeout(() => {
+      if (saveMsg.textContent === "Language saved!") saveMsg.textContent = "";
+    }, 1800);
+  });
+}
+
+if (autoDuckMediaInput) {
     autoDuckMediaInput.checked = cfg.autoDuckMedia !== false;
   }
   applyTheme(cfg.theme);
@@ -345,6 +372,9 @@ saveBtn.addEventListener("click", async () => {
     thinkingLevel: thinkingLevelSelect.value || DEFAULT_CONFIG.thinkingLevel,
     sleepTimeoutSec: clampSleepTimeoutSec(sleepTimeoutInput.value),
     responseMode: responseModeSelect.value === "normal" ? "normal" : "quiet",
+    responseLanguage: responseLanguageSelect
+      ? normalizeResponseLanguage(responseLanguageSelect.value)
+      : DEFAULT_CONFIG.responseLanguage,
     voiceResponseEnabled: Boolean(voiceResponseInput.checked),
     allowInterruption: Boolean(allowInterruptionInput.checked),
     showOverlay: Boolean(showOverlayInput.checked),
@@ -695,6 +725,17 @@ cdpBtn.addEventListener("click", async () => {
   await syncCdpUi();
 });
 
+if (responseLanguageSelect) {
+  responseLanguageSelect.addEventListener("change", async () => {
+    const responseLanguage = normalizeResponseLanguage(responseLanguageSelect.value);
+    await persistVoiceSettings({ responseLanguage });
+    saveMsg.textContent = "Language saved!";
+    setTimeout(() => {
+      if (saveMsg.textContent === "Language saved!") saveMsg.textContent = "";
+    }, 1800);
+  });
+}
+
 if (autoDuckMediaInput) {
   autoDuckMediaInput.addEventListener("change", async () => {
     await persistVoiceSettings({ autoDuckMedia: Boolean(autoDuckMediaInput.checked) });
@@ -720,6 +761,9 @@ if (typeof chrome !== "undefined" && chrome.storage?.onChanged) {
     }
     if (changes.responseMode) {
       responseModeSelect.value = changes.responseMode.newValue === "normal" ? "normal" : "quiet";
+    }
+    if (changes.responseLanguage && responseLanguageSelect) {
+      responseLanguageSelect.value = normalizeResponseLanguage(changes.responseLanguage.newValue);
     }
     if (changes.voiceLockEnabled) {
       voiceLockEnabledInput.checked = Boolean(changes.voiceLockEnabled.newValue);

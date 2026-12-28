@@ -7,6 +7,7 @@ import {
   clampSleepTimeoutSec,
   getConfig,
   normalizeMicSensitivity,
+  normalizeResponseLanguage,
   normalizeVoiceLockStrictness,
 } from "./core/config.js";
 import { resolveModelChain, resolveModelConfig } from "./voice/model_catalog.js";
@@ -157,6 +158,7 @@ function buildTurnActionSignature(toolName, args = {}) {
 // Deterministic silent-ack audio suppression & pre-tool/micro-blip hold gate
 let voiceResponseEnabled = true;
 let responseMode = "quiet";
+let activeResponseLanguage = "auto";
 let turnToolResults = [];
 let shouldSuppressTurnAudio = false;
 let silentTurnLogged = false;
@@ -1014,6 +1016,7 @@ async function handleToolCalls(ws, epoch, functionCalls) {
       // 2-Layer Search Intent Gate: block searches triggered by noise, coughs, single words, or fragments.
       const searchCheck = evaluateSearchIntent(turnUserTranscript, fcName, fcArgs, {
         hasVerifiedUserSpeechInTurn,
+        responseLanguage: activeResponseLanguage,
       });
       if (!searchCheck.allowed) {
         console.warn(
@@ -1042,6 +1045,7 @@ async function handleToolCalls(ws, epoch, functionCalls) {
       if (isGoalCall) {
         const goalCheck = evaluateGoalStartIntent(turnUserTranscript, fcName, fcArgs, {
           hasVerifiedUserSpeechInTurn,
+          responseLanguage: activeResponseLanguage,
         });
         if (!goalCheck.allowed) {
           console.warn(
@@ -1401,6 +1405,11 @@ async function connectGeminiLive({ isReconnect = false, overrideConfig = null, s
   } else {
     responseMode = cfg.responseMode === "normal" ? "normal" : "quiet";
   }
+  if (lastSessionConfig && Object.prototype.hasOwnProperty.call(lastSessionConfig, "responseLanguage")) {
+    activeResponseLanguage = normalizeResponseLanguage(lastSessionConfig.responseLanguage);
+  } else {
+    activeResponseLanguage = normalizeResponseLanguage(cfg.responseLanguage);
+  }
   const allowInterruption =
     lastSessionConfig && typeof lastSessionConfig.allowInterruption === "boolean"
       ? lastSessionConfig.allowInterruption
@@ -1485,6 +1494,7 @@ async function connectGeminiLive({ isReconnect = false, overrideConfig = null, s
       asyncReasoning: currentModelConfig.asyncReasoning,
       responseMode,
       voiceResponseEnabled,
+      responseLanguage: activeResponseLanguage,
     });
     const setupMsg = buildSetupMessage({
       model: currentModelConfig.wireModel,
@@ -1747,6 +1757,24 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       console.log(`[HandsFree QuietMode ${ts()}] responseMode -> ${responseMode}`);
       if (
         changed &&
+        socket &&
+        socket.readyState === WebSocket.OPEN &&
+        !vadGate.isModelSpeaking &&
+        pendingToolCalls === 0
+      ) {
+        closeActiveSocket();
+        connectGeminiLive({ isReconnect: true, overrideConfig: lastSessionConfig });
+      }
+    }
+    if (Object.prototype.hasOwnProperty.call(patch, "responseLanguage")) {
+      const nextLang = normalizeResponseLanguage(patch.responseLanguage);
+      const changed = activeResponseLanguage !== nextLang;
+      activeResponseLanguage = nextLang;
+      lastSessionConfig.responseLanguage = nextLang;
+      console.log(`[HandsFree Language ${ts()}] responseLanguage -> ${activeResponseLanguage}`);
+      if (
+        changed &&
+        sessionManager.state === SessionState.LISTENING &&
         socket &&
         socket.readyState === WebSocket.OPEN &&
         !vadGate.isModelSpeaking &&

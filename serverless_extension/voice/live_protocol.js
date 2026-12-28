@@ -3,8 +3,35 @@
  * Unit-testable in Node with zero browser API dependencies.
  */
 
+import {
+  NON_LATIN_RESPONSE_LANGUAGES,
+  SUPPORTED_RESPONSE_LANGUAGES,
+  getResponseLanguageName,
+  normalizeResponseLanguage,
+} from "../core/config.js";
+
+export {
+  NON_LATIN_RESPONSE_LANGUAGES,
+  SUPPORTED_RESPONSE_LANGUAGES,
+  getResponseLanguageName,
+  normalizeResponseLanguage,
+};
+
 export const INPUT_SAMPLE_RATE = 16000;
 export const OUTPUT_SAMPLE_RATE = 24000;
+
+export function buildLanguageDirective(responseLanguage = "auto") {
+  const code = normalizeResponseLanguage(responseLanguage);
+  if (code === "auto") {
+    return "Reply in the same language the user speaks.";
+  }
+  const langName = getResponseLanguageName(code);
+  return (
+    `DEFAULT RESPONSE LANGUAGE: Always reply to the user (both spoken voice and Reply Pill text) ` +
+    `in natural, everyday ${langName} by default, unless the user explicitly asks to switch languages ` +
+    `for a specific reply. Keep all tool names, tool arguments, URLs, and element IDs strictly in English/exact page format.`
+  );
+}
 
 export const SYSTEM_INSTRUCTION =
   "You are HandsFree, a fast, concise voice assistant that observes and controls Google Chrome. " +
@@ -152,7 +179,7 @@ export function evaluateSearchIntent(
   transcript,
   toolName,
   args = {},
-  { hasVerifiedUserSpeechInTurn = true } = {}
+  { hasVerifiedUserSpeechInTurn = true, responseLanguage = "auto" } = {}
 ) {
   if (!isSearchToolCall(toolName, args)) {
     return { allowed: true, isSearchCall: false, reason: "not_search_call" };
@@ -169,7 +196,7 @@ export function evaluateSearchIntent(
     return { allowed: false, isSearchCall: true, reason: "empty_transcript", normalized: "" };
   }
 
-  const stripped = rawClean.replace(/[^\p{L}\p{N}\s']/gu, " ").replace(/\s+/g, " ").trim();
+  const stripped = rawClean.replace(/[^\p{L}\p{M}\p{N}\s']/gu, " ").replace(/\s+/g, " ").trim();
   const words = stripped ? stripped.split(" ") : [];
   const meaningfulWords = words.filter((w) => {
     const lw = w.toLowerCase();
@@ -185,6 +212,11 @@ export function evaluateSearchIntent(
     };
   }
 
+  const normalizedLang = normalizeResponseLanguage(responseLanguage);
+  const isNonLatinLang = NON_LATIN_RESPONSE_LANGUAGES.has(normalizedLang);
+  const hasUnicodeLetter = /\p{L}/u.test(stripped);
+  const meaningfulLetterWords = meaningfulWords.filter((w) => /\p{L}/u.test(w));
+
   const isQuestion = SEARCH_QUESTION_RE.test(rawClean);
   const isCommand = SEARCH_COMMAND_RE.test(rawClean);
   const isYtSearch =
@@ -192,15 +224,26 @@ export function evaluateSearchIntent(
     YOUTUBE_SEARCH_COMMAND_RE.test(rawClean);
   const isExplicitQuestionPunct = rawClean.endsWith("?") && meaningfulWords.length >= 3;
 
-  // Reject isolated non-Latin noise hallucinations unless they contain real multi-word query structure
+  // Reject isolated non-Latin noise hallucinations unless a matching non-Latin
+  // responseLanguage is selected with >= 2 meaningful letter words, or explicit question punctuation.
   const hasLatin = /[a-zA-Z]/.test(stripped);
-  if (!hasLatin && !isExplicitQuestionPunct) {
-    return {
-      allowed: false,
-      isSearchCall: true,
-      reason: "non_latin_fragment",
-      normalized: rawClean,
-    };
+  if (!hasLatin) {
+    if (isNonLatinLang && hasUnicodeLetter && meaningfulLetterWords.length >= 2) {
+      return {
+        allowed: true,
+        isSearchCall: true,
+        reason: "non_latin_language_query",
+        normalized: rawClean,
+      };
+    }
+    if (!isExplicitQuestionPunct) {
+      return {
+        allowed: false,
+        isSearchCall: true,
+        reason: "non_latin_fragment",
+        normalized: rawClean,
+      };
+    }
   }
 
   if (isQuestion || isCommand || isYtSearch || isExplicitQuestionPunct) {
@@ -234,7 +277,7 @@ export function evaluateGoalStartIntent(
   transcript,
   toolName,
   args = {},
-  { hasVerifiedUserSpeechInTurn = true } = {}
+  { hasVerifiedUserSpeechInTurn = true, responseLanguage = "auto" } = {}
 ) {
   if (String(toolName || "").toLowerCase() !== "delegate_complex_task") {
     return { allowed: true, reason: "not_goal_call" };
@@ -252,13 +295,16 @@ export function evaluateGoalStartIntent(
   if (goalAction === "start") {
     const clean = String(transcript || "")
       .replace(/[\u200B-\u200D\uFEFF]/g, "")
-      .replace(/[^\p{L}\p{N}\s']/gu, " ")
+      .replace(/[^\p{L}\p{M}\p{N}\s']/gu, " ")
       .replace(/\s+/g, " ")
       .trim();
     const meaningful = clean
       ? clean.split(" ").filter((w) => w.length > 0 && !SEARCH_FILLER_WORDS.has(w.toLowerCase()))
       : [];
-    if (meaningful.length < 3) {
+    const normalizedLang = normalizeResponseLanguage(responseLanguage);
+    const isNonLatinLang = NON_LATIN_RESPONSE_LANGUAGES.has(normalizedLang);
+    const letterWords = meaningful.filter((w) => /\p{L}/u.test(w));
+    if (meaningful.length < 3 || !/\p{L}/u.test(clean) || (isNonLatinLang && letterWords.length < 2)) {
       return { allowed: false, reason: "no_genuine_goal_intent" };
     }
     return { allowed: true, reason: "genuine_goal_start" };
@@ -274,12 +320,14 @@ export function buildSystemInstruction({
   asyncReasoning = false,
   responseMode = "quiet",
   voiceResponseEnabled = true,
+  responseLanguage = "auto",
 } = {}) {
   const parts = [
     SYSTEM_INSTRUCTION,
     SEARCH_INTENT_GUARD_DIRECTIVE,
     OVERLAY_DISMISS_DIRECTIVE,
     GOAL_ROUTING_DIRECTIVE,
+    buildLanguageDirective(responseLanguage),
   ];
   if (responseMode === "quiet") {
     parts.push(QUIET_MODE_GUARD);

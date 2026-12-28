@@ -26,7 +26,12 @@ import { PolicyEngine } from "./core/tools/policy.js";
 import { BrowserTools } from "./core/tools/browser_tools.js";
 import { PageTools } from "./core/tools/page_tools.js";
 import { ToolRegistry } from "./voice/tool_registry.js";
-import { getConfig, saveConfig } from "./core/config.js";
+import {
+  getConfig,
+  getResponseLanguageName,
+  normalizeResponseLanguage,
+  saveConfig,
+} from "./core/config.js";
 import {
   DUCK_MIN_VOLUME,
   DUCK_TARGET_VOLUME,
@@ -2512,6 +2517,7 @@ async function handleComplexTask(args = {}) {
         fallbackModel,
         thinkingLevel,
         includeHeaders: effectiveIncludeHeaders,
+        responseLanguage: normalizeResponseLanguage(cfg.responseLanguage),
         signal: abortController.signal,
       });
 
@@ -4729,10 +4735,13 @@ async function executeTool(name, args = {}) {
         const [active] = await chrome.tabs.query({ active: true, lastFocusedWindow: true }).catch(() => []);
         targetTabId = active?.id ?? null;
       }
+      const cfg = await getConfig();
+      const responseLanguage = normalizeResponseLanguage(cfg.responseLanguage);
       const goalText = String(args.goal || args.task || "").trim();
       const res = await goalRunner.start({
         goal: goalText,
         constraints: String(args.constraints || "").trim(),
+        responseLanguage,
         tabId: targetTabId,
       });
       if (!res?.ok) {
@@ -4743,8 +4752,11 @@ async function executeTool(name, args = {}) {
         goalStarted: true,
         goalId: res.goalId,
         status: "running",
+        responseLanguage,
         message:
-          "Goal started in background. Progress pill is visible; I will pause for choices, CAPTCHA/login, or payment.",
+          responseLanguage !== "auto"
+            ? `Goal started in background. Progress pill is visible; I will pause for choices, CAPTCHA/login, or payment. Respond to the user in ${getResponseLanguageName(responseLanguage)}.`
+            : "Goal started in background. Progress pill is visible; I will pause for choices, CAPTCHA/login, or payment.",
         voiceMode: "brief",
       };
     }
@@ -4760,7 +4772,20 @@ async function executeTool(name, args = {}) {
       return { success: true, goalStopped: true, status: "stopped", voiceMode: "brief" };
     }
     if (goalAction === "status") {
-      return { success: true, ...goalRunner.getStatus(), voiceMode: "speak" };
+      const st = goalRunner.getStatus();
+      const lang = normalizeResponseLanguage(st.responseLanguage);
+      const extra =
+        st.status === "paused_choice"
+          ? {
+              needsClarification: true,
+              responseLanguage: lang,
+              message:
+                lang !== "auto"
+                  ? `Ask the user the clarification question naturally in ${getResponseLanguageName(lang)}: ${st.checkpoint?.question || st.statusLine || ""}`
+                  : st.checkpoint?.question || st.statusLine || "",
+            }
+          : { responseLanguage: lang };
+      return { success: true, ...st, ...extra, voiceMode: "speak" };
     }
     return {
       success: false,
@@ -5086,6 +5111,7 @@ const goalRunner = new GoalRunner({
                 target: "offscreen",
                 type: "GOAL_CHECKPOINT_EVENT",
                 status: state.status,
+                responseLanguage: normalizeResponseLanguage(state.responseLanguage),
                 message: state.checkpoint?.message || state.statusLine || "",
                 question: state.checkpoint?.question || "",
                 options: Array.isArray(state.checkpoint?.options) ? state.checkpoint.options : [],
@@ -5633,6 +5659,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (typeof raw.voiceLockStrictness === "string") patch.voiceLockStrictness = raw.voiceLockStrictness;
     if (typeof raw.micSensitivity === "string") patch.micSensitivity = raw.micSensitivity;
     if (typeof raw.autoDuckMedia === "boolean") patch.autoDuckMedia = raw.autoDuckMedia;
+    if (typeof raw.responseLanguage === "string") {
+      patch.responseLanguage = normalizeResponseLanguage(raw.responseLanguage);
+    }
     if (Object.prototype.hasOwnProperty.call(raw, "voiceProfile")) {
       patch.voiceProfile = raw.voiceProfile && typeof raw.voiceProfile === "object" ? raw.voiceProfile : null;
     }
@@ -5650,6 +5679,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
       if (Object.prototype.hasOwnProperty.call(patch, "micSensitivity")) {
         forwardConfig.micSensitivity = cfg.micSensitivity;
+      }
+      if (Object.prototype.hasOwnProperty.call(patch, "responseLanguage")) {
+        forwardConfig.responseLanguage = cfg.responseLanguage;
       }
       if (Object.prototype.hasOwnProperty.call(patch, "voiceProfile")) {
         forwardConfig.voiceProfile = cfg.voiceProfile;
@@ -5669,6 +5701,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         voiceLockStrictness: cfg.voiceLockStrictness,
         micSensitivity: cfg.micSensitivity,
         autoDuckMedia: cfg.autoDuckMedia !== false,
+        responseLanguage: cfg.responseLanguage,
         voiceProfile: cfg.voiceProfile,
       });
     })().catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
@@ -5810,9 +5843,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const [active] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
         targetTabId = active?.id ?? null;
       }
+      const cfg = await getConfig();
       const res = await goalRunner.start({
         goal: message.goal,
         constraints: message.constraints || "",
+        responseLanguage: normalizeResponseLanguage(cfg.responseLanguage),
         tabId: targetTabId,
         maxSteps: message.maxSteps,
       });

@@ -7,6 +7,7 @@
  * chrome.storage.session persistence.
  */
 
+import { getResponseLanguageName, normalizeResponseLanguage } from "./config.js";
 import { callPlannerModel } from "./model_router.js";
 
 export const GOAL_STORAGE_KEY = "hf_active_goal_v1";
@@ -254,8 +255,14 @@ export function buildGoalPlannerPrompt({
   mode = "execute",
   plan = [],
   planIndex = 0,
+  responseLanguage = "auto",
 } = {}) {
   const isInitialPlan = mode === "plan";
+  const langCode = normalizeResponseLanguage(responseLanguage);
+  const outputLanguageRule =
+    langCode !== "auto"
+      ? `OUTPUT LANGUAGE: Keep all JSON keys, action types (click, type, select_dropdown, ask_user, done, etc.), and page selectors strictly in English. Write all user-facing strings (question, summary, reason, and concise step status descriptions) in natural ${getResponseLanguageName(langCode)}.`
+      : null;
   const systemInstruction = [
     isInitialPlan
       ? "You are HandsFree's upfront task planner. Build a concise step list (max 8 steps) directly on the target site (no deep research) AND emit the firstAction. On flight/train forms: always confirm every From/To city via select_dropdown (so airport/station code is bound), switch Return to One-way if the user gave no return date, and only click Search once From, To, and Date are all valid."
@@ -281,7 +288,8 @@ export function buildGoalPlannerPrompt({
     useVision
       ? "A viewport screenshot is attached. If DOM UIDs are missing or blocked, use click_xy with native box_2d: [ymin, xmin, ymax, xmax] (0..1000) or xNorm/yNorm."
       : "Prefer DOM UIDs (click/type/select_dropdown) first. Set need_replan: true if the plan no longer fits.",
-  ].join(" ");
+    outputLanguageRule,
+  ].filter(Boolean).join(" ");
 
   const safeElements = (
     Array.isArray(pageState?.top_actions)
@@ -401,6 +409,7 @@ export class GoalRunner {
       goalId: null,
       goal: "",
       constraints: "",
+      responseLanguage: "auto",
       tabId: null,
       step: 0,
       maxSteps: DEFAULT_MAX_STEPS,
@@ -432,6 +441,7 @@ export class GoalRunner {
       step: s.step,
       maxSteps: s.maxSteps,
       goal: s.goal,
+      responseLanguage: normalizeResponseLanguage(s.responseLanguage),
       statusLine: s.statusLine,
       lastModel: s.lastModel,
       checkpoint: s.checkpoint ? { ...s.checkpoint } : null,
@@ -483,6 +493,7 @@ export class GoalRunner {
   async start({
     goal,
     constraints = "",
+    responseLanguage = "auto",
     tabId,
     maxSteps = DEFAULT_MAX_STEPS,
   } = {}) {
@@ -507,6 +518,7 @@ export class GoalRunner {
       goalId,
       goal: cleanGoal,
       constraints: String(constraints || "").trim(),
+      responseLanguage: normalizeResponseLanguage(responseLanguage),
       tabId,
       step: 0,
       maxSteps: Math.max(1, Math.min(30, Number(maxSteps) || DEFAULT_MAX_STEPS)),
@@ -731,6 +743,7 @@ export class GoalRunner {
         mode: isInitialPlan ? "plan" : "execute",
         plan: this._state.plan,
         planIndex: this._state.planIndex,
+        responseLanguage: this._state.responseLanguage || "auto",
       });
       const activeDiag = diagnosisHint;
       diagnosisHint = null;
